@@ -1,0 +1,203 @@
+export interface Gd {
+  id: string;
+  organizerUserId: string;
+  topic: string;
+  scheduledAt: string;
+  durationMins: number;
+  entryFeeCents: number;
+  organizerPaymentId: string | null;
+  joinUrl: string | null;
+  providerRoomId: string | null;
+  status: "scheduled" | "live" | "completed" | "cancelled";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Participant {
+  id: string;
+  gdId: string;
+  userId: string;
+  paymentId: string | null;
+  spokenSeconds: number;
+  status: "joined" | "removed" | "completed";
+  createdAt: string;
+}
+
+export interface Vote {
+  id: string;
+  gdId: string;
+  voterUserId: string;
+  rank: 1 | 2 | 3;
+  votedUserId: string;
+  createdAt: string;
+}
+
+export interface SpeakerPoints {
+  id: string;
+  gdId: string;
+  userId: string;
+  points: number;
+  rankInGd: 1 | 2 | 3;
+}
+
+export interface CreateGdInput {
+  organizerUserId: string;
+  topic: string;
+  scheduledAt: string;
+  durationMins: number;
+  entryFeeCents: number;
+}
+
+export interface ListGdsQuery {
+  upcoming?: boolean;
+  organizerUserId?: string;
+}
+
+export class DuplicateParticipantError extends Error {}
+export class DuplicateVoteError extends Error {}
+
+export interface GdsRepository {
+  create(input: CreateGdInput): Promise<Gd>;
+  findById(id: string): Promise<Gd | null>;
+  list(query: ListGdsQuery): Promise<Gd[]>;
+  update(id: string, patch: Partial<Pick<Gd, "status" | "organizerPaymentId">>): Promise<Gd | null>;
+  setJoinUrl(id: string, joinUrl: string, providerRoomId: string): Promise<void>;
+
+  createParticipant(gdId: string, userId: string): Promise<Participant>;
+  attachParticipantPayment(participantId: string, paymentId: string): Promise<void>;
+  getParticipant(gdId: string, userId: string): Promise<Participant | null>;
+  listParticipants(gdId: string): Promise<Participant[]>;
+  removeParticipant(gdId: string, userId: string): Promise<void>;
+  setSpokenSeconds(gdId: string, userId: string, spokenSeconds: number): Promise<void>;
+
+  createVote(gdId: string, voterUserId: string, rank: 1 | 2 | 3, votedUserId: string): Promise<Vote>;
+  listVotes(gdId: string): Promise<Vote[]>;
+
+  saveSpeakerPoints(gdId: string, results: { userId: string; points: number; rankInGd: 1 | 2 | 3 }[]): Promise<void>;
+  listSpeakerPoints(gdId: string): Promise<SpeakerPoints[]>;
+}
+
+// test-only
+export class InMemoryGdsRepository implements GdsRepository {
+  private gds = new Map<string, Gd>();
+  private participants = new Map<string, Participant>();
+  private votes: Vote[] = [];
+  private speakerPoints: SpeakerPoints[] = [];
+  private nextId = 1;
+
+  async create(input: CreateGdInput): Promise<Gd> {
+    const id = `gd-${this.nextId++}`;
+    const now = new Date().toISOString();
+    const gd: Gd = {
+      id,
+      organizerUserId: input.organizerUserId,
+      topic: input.topic,
+      scheduledAt: input.scheduledAt,
+      durationMins: input.durationMins,
+      entryFeeCents: input.entryFeeCents,
+      organizerPaymentId: null,
+      joinUrl: null,
+      providerRoomId: null,
+      status: "scheduled",
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.gds.set(id, gd);
+    return gd;
+  }
+
+  async findById(id: string): Promise<Gd | null> {
+    return this.gds.get(id) ?? null;
+  }
+
+  async list(query: ListGdsQuery): Promise<Gd[]> {
+    let all = Array.from(this.gds.values());
+    if (query.organizerUserId) all = all.filter((g) => g.organizerUserId === query.organizerUserId);
+    if (query.upcoming) all = all.filter((g) => new Date(g.scheduledAt).getTime() >= Date.now());
+    return all.sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
+  }
+
+  async update(id: string, patch: Partial<Gd>): Promise<Gd | null> {
+    const existing = this.gds.get(id);
+    if (!existing) return null;
+    const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+    this.gds.set(id, updated);
+    return updated;
+  }
+
+  async setJoinUrl(id: string, joinUrl: string, providerRoomId: string): Promise<void> {
+    const existing = this.gds.get(id);
+    if (!existing) return;
+    this.gds.set(id, { ...existing, joinUrl, providerRoomId, updatedAt: new Date().toISOString() });
+  }
+
+  async createParticipant(gdId: string, userId: string): Promise<Participant> {
+    if (Array.from(this.participants.values()).some((p) => p.gdId === gdId && p.userId === userId)) {
+      throw new DuplicateParticipantError();
+    }
+    const participant: Participant = {
+      id: `participant-${this.nextId++}`,
+      gdId,
+      userId,
+      paymentId: null,
+      spokenSeconds: 0,
+      status: "joined",
+      createdAt: new Date().toISOString(),
+    };
+    this.participants.set(`${gdId}:${userId}`, participant);
+    return participant;
+  }
+
+  async attachParticipantPayment(participantId: string, paymentId: string): Promise<void> {
+    for (const [key, p] of this.participants) {
+      if (p.id === participantId) {
+        this.participants.set(key, { ...p, paymentId });
+        return;
+      }
+    }
+  }
+
+  async getParticipant(gdId: string, userId: string): Promise<Participant | null> {
+    return this.participants.get(`${gdId}:${userId}`) ?? null;
+  }
+
+  async listParticipants(gdId: string): Promise<Participant[]> {
+    return Array.from(this.participants.values()).filter((p) => p.gdId === gdId);
+  }
+
+  async removeParticipant(gdId: string, userId: string): Promise<void> {
+    const key = `${gdId}:${userId}`;
+    const existing = this.participants.get(key);
+    if (existing) this.participants.set(key, { ...existing, status: "removed" });
+  }
+
+  async setSpokenSeconds(gdId: string, userId: string, spokenSeconds: number): Promise<void> {
+    const key = `${gdId}:${userId}`;
+    const existing = this.participants.get(key);
+    if (existing) this.participants.set(key, { ...existing, spokenSeconds });
+  }
+
+  async createVote(gdId: string, voterUserId: string, rank: 1 | 2 | 3, votedUserId: string): Promise<Vote> {
+    if (this.votes.some((v) => v.gdId === gdId && v.voterUserId === voterUserId && v.rank === rank)) {
+      throw new DuplicateVoteError();
+    }
+    const vote: Vote = { id: `vote-${this.nextId++}`, gdId, voterUserId, rank, votedUserId, createdAt: new Date().toISOString() };
+    this.votes.push(vote);
+    return vote;
+  }
+
+  async listVotes(gdId: string): Promise<Vote[]> {
+    return this.votes.filter((v) => v.gdId === gdId);
+  }
+
+  async saveSpeakerPoints(gdId: string, results: { userId: string; points: number; rankInGd: 1 | 2 | 3 }[]): Promise<void> {
+    this.speakerPoints = this.speakerPoints.filter((sp) => sp.gdId !== gdId);
+    for (const r of results) {
+      this.speakerPoints.push({ id: `points-${this.nextId++}`, gdId, userId: r.userId, points: r.points, rankInGd: r.rankInGd });
+    }
+  }
+
+  async listSpeakerPoints(gdId: string): Promise<SpeakerPoints[]> {
+    return this.speakerPoints.filter((sp) => sp.gdId === gdId);
+  }
+}
