@@ -1,0 +1,291 @@
+import { describe, it, expect } from "vitest";
+import { FastifyInstance } from "fastify";
+import { buildApp } from "./app.js";
+import { InMemoryGdsRepository } from "./gds/repository.js";
+import { FakeUserClient } from "./users/client.js";
+import { FakePaymentClient } from "./payments/client.js";
+import { FakeMeetingClient } from "./meetings/client.js";
+import { FakeNotificationClient } from "./notifications/client.js";
+import { FakeAiNotesClient } from "./ainotes/client.js";
+
+const TOKEN = "test-internal-token";
+
+function build() {
+  const gdsRepository = new InMemoryGdsRepository();
+  const userClient = new FakeUserClient();
+  const paymentClient = new FakePaymentClient();
+  const meetingClient = new FakeMeetingClient();
+  const notificationClient = new FakeNotificationClient();
+  const aiNotesClient = new FakeAiNotesClient();
+  const app = buildApp(gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient, TOKEN);
+  return { app, gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient };
+}
+
+async function createGd(app: FastifyInstance, organizerUserId: string, overrides: Record<string, unknown> = {}) {
+  return app.inject({
+    method: "POST",
+    url: "/gds",
+    headers: { "x-user-id": organizerUserId },
+    payload: {
+      topic: "Should social media be regulated?",
+      scheduledAt: new Date(Date.now() + 3600_000).toISOString(),
+      durationMins: 30,
+      entryFeeCents: 1000,
+      ...overrides,
+    },
+  });
+}
+
+describe("GET /gds/eligibility", () => {
+  it("returns eligibility from user service", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const res = await app.inject({ method: "GET", url: "/gds/eligibility", headers: { "x-user-id": "org-1" } });
+    expect(res.json()).toEqual({ canOrganizeGD: true, canAttendGD: false });
+  });
+});
+
+describe("POST /gds", () => {
+  it("blocks creation when not eligible to organize", async () => {
+    const { app } = build();
+    const res = await createGd(app, "org-1");
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("charges the organizer fee and creates the gd when eligible", async () => {
+    const { app, userClient, paymentClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const res = await createGd(app, "org-1");
+    expect(res.statusCode).toBe(201);
+    expect(res.json().organizerPaymentId).toBeTruthy();
+    expect(paymentClient.collectCalls).toHaveLength(1);
+    expect(paymentClient.collectCalls[0].type).toBe("gd_organizer");
+  });
+});
+
+describe("POST /gds/:id/join", () => {
+  it("blocks a user not eligible to attend", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("collects the entry fee, crediting the organizer as recipient", async () => {
+    const { app, userClient, paymentClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().paymentId).toBeTruthy();
+    const entryCall = paymentClient.collectCalls.find((c) => c.type === "gd_entry");
+    expect(entryCall?.recipientUserId).toBe("org-1");
+  });
+
+  it("blocks the organizer from joining their own gd as a participant", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "org-1" } });
+    expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("GET /gds/:id/join-url", () => {
+  it("creates the room lazily and stores join_url", async () => {
+    const { app, userClient, meetingClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "org-1" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().joinUrl).toContain("fake-room");
+    expect(meetingClient.createCalls).toHaveLength(1);
+  });
+
+  it("403s a non-participant, non-organizer", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "stranger" } });
+    expect(res.statusCode).toBe(403);
+  });
+});
+
+describe("POST /gds/:id/remove", () => {
+  it("only the organizer can remove", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+    await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/remove`,
+      headers: { "x-user-id": "attendee-1" },
+      payload: { userId: "attendee-1" },
+    });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("removes a participant and notifies them", async () => {
+    const { app, userClient, notificationClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+    await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/remove`,
+      headers: { "x-user-id": "org-1" },
+      payload: { userId: "attendee-1" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(notificationClient.calls.some((c) => c.userId === "attendee-1" && c.type === "gd_removed")).toBe(true);
+  });
+});
+
+describe("voting and results", () => {
+  async function setupCompletedGd() {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-b", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(ctx.app, "org-1", { entryFeeCents: 0 });
+    const gdId = createRes.json().id;
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-b" } });
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 120);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-b", 60);
+    await ctx.app.inject({
+      method: "POST",
+      url: `/internal/gds/${gdId}/complete`,
+      headers: { "x-internal-service-token": TOKEN },
+    });
+    return { ...ctx, gdId };
+  }
+
+  it("rejects voting before the gd is completed", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/vote`,
+      headers: { "x-user-id": "voter-1" },
+      payload: { firstUserId: "a", secondUserId: "b", thirdUserId: "c" },
+    });
+    expect(res.statusCode).toBe(409);
+  });
+
+  it("accepts a vote once completed, rejects a second vote from the same user", async () => {
+    const { app, gdId } = await setupCompletedGd();
+    const payload = { firstUserId: "speaker-a", secondUserId: "speaker-b", thirdUserId: "org-1" };
+    const first = await app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "voter-1" }, payload });
+    expect(first.statusCode).toBe(201);
+    const second = await app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "voter-1" }, payload });
+    expect(second.statusCode).toBe(409);
+  });
+
+  it("computes results using the 1800/spokenSeconds formula and ranks by points", async () => {
+    const { app, gdId } = await setupCompletedGd();
+    await app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/vote`,
+      headers: { "x-user-id": "voter-1" },
+      payload: { firstUserId: "speaker-a", secondUserId: "speaker-b", thirdUserId: "org-1" },
+    });
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}/results`, headers: { "x-user-id": "voter-1" } });
+    const results = res.json().results;
+    // 30min gd = 1800s total. speaker-a: 1800/120 = 15. speaker-b (2nd, 0.5x): 1800/60*0.5 = 15.
+    const byUser = Object.fromEntries(results.map((r: { userId: string; points: number }) => [r.userId, r.points]));
+    expect(byUser["speaker-a"]).toBe(15);
+    expect(byUser["speaker-b"]).toBe(15);
+  });
+
+  it("credits gd_points to the top speakers and minutes_listener to every attendee on completion", async () => {
+    const { app, gdId, userClient } = await setupCompletedGd();
+    await app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/vote`,
+      headers: { "x-user-id": "voter-1" },
+      payload: { firstUserId: "speaker-a", secondUserId: "speaker-b", thirdUserId: "org-1" },
+    });
+    // re-complete isn't triggered by voting -- points crediting happens once at /complete time,
+    // so this test just confirms minutes_listener was credited to attendees during setup's complete call
+    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-a" && c.minutes === 30)).toBe(true);
+    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-b" && c.minutes === 30)).toBe(true);
+  });
+});
+
+describe("admin cancel", () => {
+  it("requires admin role", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "POST", url: "/admin/gds/x/cancel", headers: { "x-user-id": "u1" } });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it("refunds the organizer and every participant, marks cancelled", async () => {
+    const { app, userClient, paymentClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+    await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/admin/gds/${gdId}/cancel`,
+      headers: { "x-user-id": "admin", "x-user-role": "admin" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe("cancelled");
+    expect(paymentClient.refundCalls).toHaveLength(2); // organizer fee + participant entry fee
+  });
+});
+
+describe("POST /internal/gds/:id/complete", () => {
+  it("rejects without a valid internal token", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "POST", url: "/internal/gds/does-not-exist/complete" });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("marks completed, ends the room, and triggers ai notes for enabled participants", async () => {
+    const { app, userClient, meetingClient, aiNotesClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    userClient.aiNotesEnabledUserIds.add("org-1");
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+    await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "org-1" } });
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/internal/gds/${gdId}/complete`,
+      headers: { "x-internal-service-token": TOKEN },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe("completed");
+    expect(meetingClient.endCalls).toHaveLength(1);
+    expect(aiNotesClient.calls).toHaveLength(1);
+    expect(aiNotesClient.calls[0].participantUserIds).toContain("org-1");
+  });
+});

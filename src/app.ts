@@ -1,0 +1,383 @@
+import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { InMemoryGdsRepository, GdsRepository, DuplicateParticipantError, DuplicateVoteError } from "./gds/repository.js";
+import { UserClient, FakeUserClient } from "./users/client.js";
+import { PaymentClient, FakePaymentClient } from "./payments/client.js";
+import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
+import { NotificationClient, FakeNotificationClient } from "./notifications/client.js";
+import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
+import { tallyPoints } from "./gds/points.js";
+
+interface CreateGdBody {
+  topic?: string;
+  scheduledAt?: string;
+  durationMins?: number;
+  entryFeeCents?: number;
+}
+
+interface VoteBody {
+  firstUserId?: string;
+  secondUserId?: string;
+  thirdUserId?: string;
+}
+
+interface RemoveBody {
+  userId?: string;
+}
+
+const DEFAULT_ORGANIZER_FEE_CENTS = Number(process.env.GD_ORGANIZER_FEE_CENTS ?? 30000);
+
+export function buildApp(
+  gdsRepository: GdsRepository = new InMemoryGdsRepository(),
+  userClient: UserClient = new FakeUserClient(),
+  paymentClient: PaymentClient = new FakePaymentClient(),
+  meetingClient: MeetingClient = new FakeMeetingClient(),
+  notificationClient: NotificationClient = new FakeNotificationClient(),
+  aiNotesClient: AiNotesClient = new FakeAiNotesClient(),
+  internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
+): FastifyInstance {
+  const app = Fastify({
+    logger: process.env.NODE_ENV === "test" ? false : { level: process.env.LOG_LEVEL ?? "info" },
+  });
+
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => {
+    if (body === "") {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(body as string));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+
+  app.get("/healthz", async () => ({ status: "ok" }));
+
+  app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!request.url.startsWith("/internal/")) return;
+    const token = request.headers["x-internal-service-token"];
+    if (!token || token !== internalServiceToken) {
+      return reply.code(401).send({ error: "invalid internal service token" });
+    }
+  });
+
+  app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (request.url.startsWith("/internal/") || request.url === "/healthz") return;
+    const userId = request.headers["x-user-id"];
+    if (!userId) {
+      return reply.code(401).send({ error: "missing X-User-Id header" });
+    }
+  });
+
+  function requireAdminRole(request: FastifyRequest, reply: FastifyReply): boolean {
+    if (request.headers["x-user-role"] !== "admin") {
+      reply.code(403).send({ error: "admin access required" });
+      return false;
+    }
+    return true;
+  }
+
+  app.get("/gds/eligibility", async (request) => {
+    const userId = request.headers["x-user-id"] as string;
+    return userClient.getEligibility(userId);
+  });
+
+  app.post<{ Body: CreateGdBody }>("/gds", async (request, reply) => {
+    const organizerUserId = request.headers["x-user-id"] as string;
+    const b = request.body ?? {};
+
+    if (typeof b.topic !== "string" || b.topic.trim().length === 0) {
+      return reply.code(400).send({ error: "topic is required" });
+    }
+    if (typeof b.scheduledAt !== "string" || Number.isNaN(new Date(b.scheduledAt).getTime())) {
+      return reply.code(400).send({ error: "scheduledAt must be a valid date string" });
+    }
+    if (typeof b.durationMins !== "number" || b.durationMins <= 0) {
+      return reply.code(400).send({ error: "durationMins must be a positive number" });
+    }
+    if (typeof b.entryFeeCents !== "number" || b.entryFeeCents < 0) {
+      return reply.code(400).send({ error: "entryFeeCents must be a non-negative number" });
+    }
+
+    const eligibility = await userClient.getEligibility(organizerUserId);
+    if (!eligibility.canOrganizeGD) {
+      return reply.code(403).send({ error: "not eligible to organize a GD (100+ minutes resolved required)" });
+    }
+
+    const { paymentId } = await paymentClient.collectPayment({
+      userId: organizerUserId,
+      amountCents: DEFAULT_ORGANIZER_FEE_CENTS,
+      type: "gd_organizer",
+      referenceType: "gd",
+      // referenceId isn't known yet (the gd row doesn't exist until after payment) -- use a
+      // synthetic, still-unique key so Payment Service's (referenceType, referenceId)
+      // idempotency doesn't collide across organizers
+      referenceId: `pending-${organizerUserId}-${b.scheduledAt}`,
+    });
+
+    const gd = await gdsRepository.create({
+      organizerUserId,
+      topic: b.topic.trim(),
+      scheduledAt: b.scheduledAt,
+      durationMins: b.durationMins,
+      entryFeeCents: b.entryFeeCents,
+    });
+    await gdsRepository.update(gd.id, { organizerPaymentId: paymentId });
+
+    request.log.info({ gdId: gd.id, organizerUserId, paymentId }, "gd created");
+    return reply.code(201).send({ ...gd, organizerPaymentId: paymentId });
+  });
+
+  app.get<{ Querystring: { upcoming?: string; organizerUserId?: string } }>("/gds", async (request) => {
+    const { upcoming, organizerUserId } = request.query ?? {};
+    return gdsRepository.list({ upcoming: upcoming === "true", organizerUserId });
+  });
+
+  app.get<{ Params: { id: string } }>("/gds/:id", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    return gd;
+  });
+
+  app.post<{ Params: { id: string } }>("/gds/:id/join", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status !== "scheduled") return reply.code(409).send({ error: "gd is not open for joining" });
+    if (gd.organizerUserId === userId) return reply.code(400).send({ error: "organizer cannot join their own gd as a participant" });
+
+    const eligibility = await userClient.getEligibility(userId);
+    if (!eligibility.canAttendGD) {
+      return reply.code(403).send({ error: "not eligible to attend a gd (50+ minutes listener required)" });
+    }
+
+    let participant;
+    try {
+      participant = await gdsRepository.createParticipant(gd.id, userId);
+    } catch (err) {
+      if (err instanceof DuplicateParticipantError) {
+        const existing = await gdsRepository.getParticipant(gd.id, userId);
+        return reply.code(200).send(existing);
+      }
+      throw err;
+    }
+
+    if (gd.entryFeeCents > 0) {
+      const { paymentId } = await paymentClient.collectPayment({
+        userId,
+        amountCents: gd.entryFeeCents,
+        type: "gd_entry",
+        referenceType: "gd_participant",
+        referenceId: participant.id,
+        recipientUserId: gd.organizerUserId,
+      });
+      await gdsRepository.attachParticipantPayment(participant.id, paymentId);
+      participant = { ...participant, paymentId };
+    }
+
+    await notificationClient.notify({
+      userId: gd.organizerUserId,
+      type: "gd_participant_joined",
+      referenceType: "gd",
+      referenceId: gd.id,
+      title: "New participant joined your GD",
+    });
+
+    request.log.info({ gdId: gd.id, userId }, "gd participant joined");
+    return reply.code(201).send(participant);
+  });
+
+  app.get<{ Params: { id: string } }>("/gds/:id/join-url", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+
+    const isOrganizer = gd.organizerUserId === userId;
+    if (!isOrganizer) {
+      const participant = await gdsRepository.getParticipant(gd.id, userId);
+      if (!participant || participant.status === "removed") {
+        return reply.code(403).send({ error: "must be a joined participant to get the join link" });
+      }
+    }
+
+    if (!gd.joinUrl) {
+      const room = await meetingClient.createRoom(gd.id, gd.durationMins);
+      await gdsRepository.setJoinUrl(gd.id, room.joinUrl, room.providerRoomId);
+      return reply.send({ joinUrl: room.joinUrl });
+    }
+    return reply.send({ joinUrl: gd.joinUrl });
+  });
+
+  app.post<{ Params: { id: string }; Body: RemoveBody }>("/gds/:id/remove", async (request, reply) => {
+    const callerUserId = request.headers["x-user-id"] as string;
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.organizerUserId !== callerUserId) return reply.code(403).send({ error: "only the organizer can remove a participant" });
+
+    const { userId } = request.body ?? {};
+    if (typeof userId !== "string" || userId.length === 0) {
+      return reply.code(400).send({ error: "userId is required" });
+    }
+
+    await gdsRepository.removeParticipant(gd.id, userId);
+    await notificationClient.notify({
+      userId,
+      type: "gd_removed",
+      referenceType: "gd",
+      referenceId: gd.id,
+      title: "You were removed from a GD",
+    });
+    request.log.info({ gdId: gd.id, removedUserId: userId }, "gd participant removed");
+    return reply.send({ removed: true });
+  });
+
+  app.post<{ Params: { id: string }; Body: VoteBody }>("/gds/:id/vote", async (request, reply) => {
+    const voterUserId = request.headers["x-user-id"] as string;
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status !== "completed") return reply.code(409).send({ error: "voting is only open once the gd has ended" });
+
+    const { firstUserId, secondUserId, thirdUserId } = request.body ?? {};
+    if (!firstUserId || !secondUserId || !thirdUserId) {
+      return reply.code(400).send({ error: "firstUserId, secondUserId, and thirdUserId are all required" });
+    }
+
+    try {
+      await gdsRepository.createVote(gd.id, voterUserId, 1, firstUserId);
+      await gdsRepository.createVote(gd.id, voterUserId, 2, secondUserId);
+      await gdsRepository.createVote(gd.id, voterUserId, 3, thirdUserId);
+    } catch (err) {
+      if (err instanceof DuplicateVoteError) {
+        return reply.code(409).send({ error: "you have already voted for this gd" });
+      }
+      throw err;
+    }
+
+    request.log.info({ gdId: gd.id, voterUserId }, "gd vote submitted");
+    return reply.code(201).send({ voted: true });
+  });
+
+  app.get<{ Params: { id: string } }>("/gds/:id/results", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+
+    const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
+    const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
+    const totals = tallyPoints(
+      votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
+      gd.durationMins * 60,
+      spokenSecondsByUserId,
+    );
+    const ranked = totals.sort((a, b) => b.points - a.points);
+    return reply.send({ results: ranked });
+  });
+
+  // internal: marks completed, persists final spoken-seconds snapshot (passed in by the
+  // realtime layer, which owns live state in Redis), tallies votes into gd_speaker_points for
+  // the top 3, credits minutes_listener for attendees and gd_points for the top 3 speakers, ends
+  // the room, and triggers AI notes for organizer + every participant with the toggle enabled
+  app.post<{ Params: { id: string } }>("/internal/gds/:id/complete", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status === "completed" || gd.status === "cancelled") {
+      return reply.send(gd);
+    }
+
+    if (gd.providerRoomId) {
+      await meetingClient.endRoom(gd.providerRoomId);
+    }
+    const updated = await gdsRepository.update(gd.id, { status: "completed" });
+
+    const participants = await gdsRepository.listParticipants(gd.id);
+    for (const p of participants) {
+      if (p.status !== "removed") {
+        await userClient.incrementMinutesListener(p.userId, gd.durationMins);
+      }
+    }
+
+    const votes = await gdsRepository.listVotes(gd.id);
+    if (votes.length > 0) {
+      const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
+      const totals = tallyPoints(
+        votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
+        gd.durationMins * 60,
+        spokenSecondsByUserId,
+      );
+      const top3 = totals.sort((a, b) => b.points - a.points).slice(0, 3);
+      await gdsRepository.saveSpeakerPoints(
+        gd.id,
+        top3.map((t, i) => ({ userId: t.userId, points: t.points, rankInGd: (i + 1) as 1 | 2 | 3 })),
+      );
+      for (const t of top3) {
+        await userClient.incrementGdPoints(t.userId, t.points);
+      }
+    }
+
+    const participantUserIds = [gd.organizerUserId, ...participants.filter((p) => p.status !== "removed").map((p) => p.userId)];
+    const enabledUserIds = await userClient.getAiNotesEnabledUserIds(participantUserIds);
+    if (enabledUserIds.length > 0) {
+      await aiNotesClient.trigger({
+        referenceType: "gd",
+        referenceId: gd.id,
+        participantUserIds: enabledUserIds,
+        providerRoomId: gd.providerRoomId ?? undefined,
+      });
+    }
+
+    request.log.info({ gdId: gd.id }, "gd completed");
+    return reply.send(updated);
+  });
+
+  // internal: called by the realtime (Socket.IO) layer to persist a live spoken-seconds update
+  // without going through the user-facing auth hooks
+  app.post<{ Params: { id: string; userId: string }; Body: { spokenSeconds?: number } }>(
+    "/internal/gds/:id/participants/:userId/spoken-seconds",
+    async (request, reply) => {
+      const { spokenSeconds } = request.body ?? {};
+      if (typeof spokenSeconds !== "number" || spokenSeconds < 0) {
+        return reply.code(400).send({ error: "spokenSeconds must be a non-negative number" });
+      }
+      await gdsRepository.setSpokenSeconds(request.params.id, request.params.userId, spokenSeconds);
+      return reply.send({ ok: true });
+    },
+  );
+
+  app.get("/admin/gds", async (request, reply) => {
+    if (!requireAdminRole(request, reply)) return;
+    return gdsRepository.list({});
+  });
+
+  // refunds the organizer's fee plus every participant's entry fee -- same fan-out pattern as
+  // Seminar Service's admin cancel
+  app.post<{ Params: { id: string } }>("/admin/gds/:id/cancel", async (request, reply) => {
+    if (!requireAdminRole(request, reply)) return;
+
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status === "cancelled") return reply.send(gd);
+
+    if (gd.organizerPaymentId) {
+      try {
+        await paymentClient.refundPayment(gd.organizerPaymentId);
+      } catch (err) {
+        request.log.error({ err, gdId: gd.id }, "admin cancel: failed to refund organizer");
+      }
+    }
+    const participants = await gdsRepository.listParticipants(gd.id);
+    for (const p of participants) {
+      if (p.paymentId) {
+        try {
+          await paymentClient.refundPayment(p.paymentId);
+        } catch (err) {
+          request.log.error({ err, participantId: p.id }, "admin cancel: failed to refund participant");
+        }
+      }
+    }
+
+    const updated = await gdsRepository.update(gd.id, { status: "cancelled" });
+    request.log.info({ gdId: gd.id, refunded: participants.length + 1 }, "gd cancelled by admin");
+    return reply.send(updated);
+  });
+
+  return app;
+}
