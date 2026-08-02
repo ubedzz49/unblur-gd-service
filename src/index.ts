@@ -8,6 +8,7 @@ import { HttpPaymentClient } from "./payments/client.js";
 import { HttpMeetingClient } from "./meetings/client.js";
 import { HttpNotificationClient } from "./notifications/client.js";
 import { HttpAiNotesClient } from "./ainotes/client.js";
+import { HttpAuditLogClient } from "./admin/audit-log-client.js";
 import { buildSocketServer } from "./realtime/socket-server.js";
 import { logger } from "./logger.js";
 
@@ -43,6 +44,7 @@ runMigrations(dbPool)
       new HttpNotificationClient(),
       new HttpAiNotesClient(),
       process.env.INTERNAL_SERVICE_TOKEN,
+      new HttpAuditLogClient(),
     );
     return app.listen({ port, host: "0.0.0.0" }).then(() => {
       buildSocketServer({

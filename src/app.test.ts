@@ -7,6 +7,7 @@ import { FakePaymentClient } from "./payments/client.js";
 import { FakeMeetingClient } from "./meetings/client.js";
 import { FakeNotificationClient } from "./notifications/client.js";
 import { FakeAiNotesClient } from "./ainotes/client.js";
+import { FakeAuditLogClient } from "./admin/audit-log-client.js";
 
 const TOKEN = "test-internal-token";
 
@@ -17,8 +18,9 @@ function build() {
   const meetingClient = new FakeMeetingClient();
   const notificationClient = new FakeNotificationClient();
   const aiNotesClient = new FakeAiNotesClient();
-  const app = buildApp(gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient, TOKEN);
-  return { app, gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient };
+  const auditLogClient = new FakeAuditLogClient();
+  const app = buildApp(gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient, TOKEN, auditLogClient);
+  return { app, gdsRepository, userClient, paymentClient, meetingClient, notificationClient, aiNotesClient, auditLogClient };
 }
 
 async function createGd(app: FastifyInstance, organizerUserId: string, overrides: Record<string, unknown> = {}) {
@@ -291,8 +293,8 @@ describe("admin cancel", () => {
     expect(res.statusCode).toBe(403);
   });
 
-  it("refunds the organizer and every participant, marks cancelled", async () => {
-    const { app, userClient, paymentClient } = build();
+  it("refunds the organizer and every participant, marks cancelled, and records an audit entry", async () => {
+    const { app, userClient, paymentClient, auditLogClient } = build();
     userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
     userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
     const createRes = await createGd(app, "org-1");
@@ -302,11 +304,27 @@ describe("admin cancel", () => {
     const res = await app.inject({
       method: "POST",
       url: `/admin/gds/${gdId}/cancel`,
-      headers: { "x-user-id": "admin", "x-user-role": "admin" },
+      headers: { "x-user-id": "admin", "x-user-role": "admin", "x-user-username": "boss" },
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().status).toBe("cancelled");
     expect(paymentClient.refundCalls).toHaveLength(2); // organizer fee + participant entry fee
+    expect(auditLogClient.calls).toHaveLength(1);
+    expect(auditLogClient.calls[0]).toMatchObject({ action: "cancel_gd", adminUsername: "boss", targetId: gdId });
+  });
+
+  it("allows a superadmin caller, not just admin", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/admin/gds/${gdId}/cancel`,
+      headers: { "x-user-id": "super-1", "x-user-role": "superadmin" },
+    });
+    expect(res.statusCode).toBe(200);
   });
 });
 
