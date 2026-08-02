@@ -6,6 +6,7 @@ import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
 import { NotificationClient, FakeNotificationClient } from "./notifications/client.js";
 import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { tallyPoints } from "./gds/points.js";
+import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
 
 interface CreateGdBody {
@@ -35,6 +36,7 @@ export function buildApp(
   notificationClient: NotificationClient = new FakeNotificationClient(),
   aiNotesClient: AiNotesClient = new FakeAiNotesClient(),
   internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
+  auditLogClient: AuditLogClient = new FakeAuditLogClient(),
 ): FastifyInstance {
   const app = Fastify(
     process.env.NODE_ENV === "test"
@@ -92,7 +94,8 @@ export function buildApp(
   });
 
   function requireAdminRole(request: FastifyRequest, reply: FastifyReply): boolean {
-    if (request.headers["x-user-role"] !== "admin") {
+    const role = request.headers["x-user-role"];
+    if (role !== "admin" && role !== "superadmin") {
       reply.code(403).send({ error: "admin access required" });
       return false;
     }
@@ -421,6 +424,14 @@ export function buildApp(
     }
 
     const updated = await gdsRepository.update(gd.id, { status: "cancelled" });
+    await auditLogClient.record({
+      adminUserId: (request.headers["x-user-id"] as string) ?? "unknown",
+      adminUsername: (request.headers["x-user-username"] as string) ?? "unknown",
+      action: "cancel_gd",
+      targetType: "gd",
+      targetId: gd.id,
+      metadata: { refunded: participants.length + 1 },
+    });
     request.log.info({ gdId: gd.id, refunded: participants.length + 1 }, "gd cancelled by admin");
     return reply.send(updated);
   });
