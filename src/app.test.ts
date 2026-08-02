@@ -221,18 +221,66 @@ describe("voting and results", () => {
     expect(byUser["speaker-b"]).toBe(15);
   });
 
-  it("credits gd_points to the top speakers and minutes_listener to every attendee on completion", async () => {
-    const { app, gdId, userClient } = await setupCompletedGd();
-    await app.inject({
+  it("credits minutes_listener to every attendee right at completion, before any voting happens", async () => {
+    const { userClient } = await setupCompletedGd();
+    // setupCompletedGd calls /internal/gds/:id/complete with zero votes cast yet -- voting opens
+    // for N hours AFTER a gd ends per the spec, so completion must not depend on votes existing
+    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-a" && c.minutes === 30)).toBe(true);
+    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-b" && c.minutes === 30)).toBe(true);
+  });
+});
+
+describe("POST /internal/gds/:id/tally-points", () => {
+  it("rejects without a valid internal token", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "POST", url: "/internal/gds/does-not-exist/tally-points" });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it("refuses to tally before the gd is completed", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const createRes = await createGd(app, "org-1");
+    const gdId = createRes.json().id;
+
+    const res = await app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    expect(res.statusCode).toBe(409);
+  });
+
+  it("tallies votes cast after completion and credits gd_points to the top speakers only", async () => {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-b", { canOrganizeGD: false, canAttendGD: true });
+    const createRes = await createGd(ctx.app, "org-1", { entryFeeCents: 0 });
+    const gdId = createRes.json().id;
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-b" } });
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 120);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-b", 60);
+
+    // complete FIRST, with zero votes -- matches the real flow (voting opens after completion)
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/complete`, headers: { "x-internal-service-token": TOKEN } });
+    expect(ctx.userClient.gdPointsCalls).toHaveLength(0);
+
+    // votes arrive during the post-completion voting window
+    await ctx.app.inject({
       method: "POST",
       url: `/gds/${gdId}/vote`,
       headers: { "x-user-id": "voter-1" },
       payload: { firstUserId: "speaker-a", secondUserId: "speaker-b", thirdUserId: "org-1" },
     });
-    // re-complete isn't triggered by voting -- points crediting happens once at /complete time,
-    // so this test just confirms minutes_listener was credited to attendees during setup's complete call
-    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-a" && c.minutes === 30)).toBe(true);
-    expect(userClient.minutesListenerCalls.some((c) => c.userId === "speaker-b" && c.minutes === 30)).toBe(true);
+
+    const res = await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.userClient.gdPointsCalls.some((c) => c.userId === "speaker-a" && c.points === 15)).toBe(true);
+    expect(ctx.userClient.gdPointsCalls.some((c) => c.userId === "speaker-b" && c.points === 15)).toBe(true);
+
+    // re-running is a no-op, doesn't double-credit
+    ctx.userClient.gdPointsCalls.length = 0;
+    const second = await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    expect(second.json().alreadyTallied).toBe(true);
+    expect(ctx.userClient.gdPointsCalls).toHaveLength(0);
   });
 });
 

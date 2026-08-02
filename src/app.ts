@@ -272,9 +272,11 @@ export function buildApp(
   });
 
   // internal: marks completed, persists final spoken-seconds snapshot (passed in by the
-  // realtime layer, which owns live state in Redis), tallies votes into gd_speaker_points for
-  // the top 3, credits minutes_listener for attendees and gd_points for the top 3 speakers, ends
-  // the room, and triggers AI notes for organizer + every participant with the toggle enabled
+  // realtime layer, which owns live state in Redis), credits minutes_listener for attendees,
+  // ends the room, and triggers AI notes for organizer + every participant with the toggle
+  // enabled. Deliberately does NOT tally votes/gd_points here -- per the spec, voting opens
+  // for N hours AFTER the gd ends, so votes don't exist yet at completion time. See
+  // /internal/gds/:id/tally-points, called separately once the voting window closes.
   app.post<{ Params: { id: string } }>("/internal/gds/:id/complete", async (request, reply) => {
     const gd = await gdsRepository.findById(request.params.id);
     if (!gd) return reply.code(404).send({ error: "gd not found" });
@@ -294,24 +296,6 @@ export function buildApp(
       }
     }
 
-    const votes = await gdsRepository.listVotes(gd.id);
-    if (votes.length > 0) {
-      const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
-      const totals = tallyPoints(
-        votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
-        gd.durationMins * 60,
-        spokenSecondsByUserId,
-      );
-      const top3 = totals.sort((a, b) => b.points - a.points).slice(0, 3);
-      await gdsRepository.saveSpeakerPoints(
-        gd.id,
-        top3.map((t, i) => ({ userId: t.userId, points: t.points, rankInGd: (i + 1) as 1 | 2 | 3 })),
-      );
-      for (const t of top3) {
-        await userClient.incrementGdPoints(t.userId, t.points);
-      }
-    }
-
     const participantUserIds = [gd.organizerUserId, ...participants.filter((p) => p.status !== "removed").map((p) => p.userId)];
     const enabledUserIds = await userClient.getAiNotesEnabledUserIds(participantUserIds);
     if (enabledUserIds.length > 0) {
@@ -325,6 +309,47 @@ export function buildApp(
 
     request.log.info({ gdId: gd.id }, "gd completed");
     return reply.send(updated);
+  });
+
+  // internal: called once the voting window (opened for N hours after the gd ends) closes --
+  // tallies gd_votes into gd_speaker_points for the top 3 and credits gd_points on User Service.
+  // Idempotent: re-running after points are already saved just overwrites with the same tally,
+  // no double-crediting risk since incrementGdPoints would still add twice on a raw re-run --
+  // guarded here by refusing a second call once points already exist for this gd.
+  app.post<{ Params: { id: string } }>("/internal/gds/:id/tally-points", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status !== "completed") {
+      return reply.code(409).send({ error: "gd must be completed before points can be tallied" });
+    }
+
+    const existing = await gdsRepository.listSpeakerPoints(gd.id);
+    if (existing.length > 0) {
+      return reply.send({ alreadyTallied: true, results: existing });
+    }
+
+    const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
+    if (votes.length === 0) {
+      return reply.send({ alreadyTallied: false, results: [] });
+    }
+
+    const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
+    const totals = tallyPoints(
+      votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
+      gd.durationMins * 60,
+      spokenSecondsByUserId,
+    );
+    const top3 = totals.sort((a, b) => b.points - a.points).slice(0, 3);
+    await gdsRepository.saveSpeakerPoints(
+      gd.id,
+      top3.map((t, i) => ({ userId: t.userId, points: t.points, rankInGd: (i + 1) as 1 | 2 | 3 })),
+    );
+    for (const t of top3) {
+      await userClient.incrementGdPoints(t.userId, t.points);
+    }
+
+    request.log.info({ gdId: gd.id, top3: top3.map((t) => t.userId) }, "gd points tallied");
+    return reply.send({ alreadyTallied: false, results: top3 });
   });
 
   // internal: called by the realtime (Socket.IO) layer to persist a live spoken-seconds update
