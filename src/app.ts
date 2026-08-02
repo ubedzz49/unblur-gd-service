@@ -104,23 +104,22 @@ export function buildApp(
       return reply.code(403).send({ error: "not eligible to organize a GD (100+ minutes resolved required)" });
     }
 
-    const { paymentId } = await paymentClient.collectPayment({
-      userId: organizerUserId,
-      amountCents: DEFAULT_ORGANIZER_FEE_CENTS,
-      type: "gd_organizer",
-      referenceType: "gd",
-      // referenceId isn't known yet (the gd row doesn't exist until after payment) -- use a
-      // synthetic, still-unique key so Payment Service's (referenceType, referenceId)
-      // idempotency doesn't collide across organizers
-      referenceId: `pending-${organizerUserId}-${b.scheduledAt}`,
-    });
-
+    // Payment Service's reference_id column is a UUID -- the gd row must exist first so its
+    // real id can be the payment's referenceId, rather than a synthetic pre-creation key.
     const gd = await gdsRepository.create({
       organizerUserId,
       topic: b.topic.trim(),
       scheduledAt: b.scheduledAt,
       durationMins: b.durationMins,
       entryFeeCents: b.entryFeeCents,
+    });
+
+    const { paymentId } = await paymentClient.collectPayment({
+      userId: organizerUserId,
+      amountCents: DEFAULT_ORGANIZER_FEE_CENTS,
+      type: "gd_organizer",
+      referenceType: "gd",
+      referenceId: gd.id,
     });
     await gdsRepository.update(gd.id, { organizerPaymentId: paymentId });
 
