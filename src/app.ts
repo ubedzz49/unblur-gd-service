@@ -286,21 +286,52 @@ export function buildApp(
     return reply.send({ removed: true });
   });
 
+  // Who was in the discussion: the organizer and everyone who joined and wasn't removed. Only
+  // they can vote, and only for each other.
+  async function roomMembers(gd: Gd) {
+    const participants = (await gdsRepository.listParticipants(gd.id)).filter((p) => p.status !== "removed");
+    return { participants, memberIds: new Set([gd.organizerUserId, ...participants.map((p) => p.userId)]) };
+  }
+
+  // The people a member can rank, and whether they've voted already. Members only.
+  app.get<{ Params: { id: string } }>("/gds/:id/participants", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string;
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    const { participants, memberIds } = await roomMembers(gd);
+    if (!memberIds.has(userId)) return reply.code(403).send({ error: "only people in this gd can see who took part" });
+    const votes = await gdsRepository.listVotes(gd.id);
+    return reply.send({
+      organizerUserId: gd.organizerUserId,
+      participants: participants.map((p) => ({ userId: p.userId, spokenSeconds: p.spokenSeconds })),
+      viewerVoted: votes.some((v) => v.voterUserId === userId),
+    });
+  });
+
   app.post<{ Params: { id: string }; Body: VoteBody }>("/gds/:id/vote", async (request, reply) => {
     const voterUserId = request.headers["x-user-id"] as string;
     const gd = await gdsRepository.findById(request.params.id);
     if (!gd) return reply.code(404).send({ error: "gd not found" });
     if (gd.status !== "completed") return reply.code(409).send({ error: "voting is only open once the gd has ended" });
 
+    const { memberIds } = await roomMembers(gd);
+    if (!memberIds.has(voterUserId)) return reply.code(403).send({ error: "only people in this gd can vote" });
+
+    // 1st is required; 2nd and 3rd are optional so a small group can still vote
     const { firstUserId, secondUserId, thirdUserId } = request.body ?? {};
-    if (!firstUserId || !secondUserId || !thirdUserId) {
-      return reply.code(400).send({ error: "firstUserId, secondUserId, and thirdUserId are all required" });
+    const picks = [firstUserId, secondUserId, thirdUserId];
+    if (!firstUserId || (thirdUserId && !secondUserId)) {
+      return reply.code(400).send({ error: "pick at least a 1st place, in order" });
     }
+    const chosen = picks.filter((p): p is string => !!p);
+    if (new Set(chosen).size !== chosen.length) return reply.code(400).send({ error: "pick a different person for each place" });
+    if (chosen.includes(voterUserId)) return reply.code(400).send({ error: "you can't vote for yourself" });
+    if (chosen.some((p) => !memberIds.has(p))) return reply.code(400).send({ error: "you can only vote for people in this gd" });
 
     try {
-      await gdsRepository.createVote(gd.id, voterUserId, 1, firstUserId);
-      await gdsRepository.createVote(gd.id, voterUserId, 2, secondUserId);
-      await gdsRepository.createVote(gd.id, voterUserId, 3, thirdUserId);
+      for (const [i, votedUserId] of chosen.entries()) {
+        await gdsRepository.createVote(gd.id, voterUserId, (i + 1) as 1 | 2 | 3, votedUserId);
+      }
     } catch (err) {
       if (err instanceof DuplicateVoteError) {
         return reply.code(409).send({ error: "you have already voted for this gd" });
