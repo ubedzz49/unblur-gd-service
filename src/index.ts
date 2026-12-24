@@ -46,6 +46,17 @@ runMigrations(dbPool)
       process.env.INTERNAL_SERVICE_TOKEN,
       new HttpAuditLogClient(),
     );
+    // GDs go live, finish and get their points tallied on their own
+    setInterval(() => {
+      app
+        .inject({
+          method: "POST",
+          url: "/internal/gds/sweep",
+          headers: { "x-internal-service-token": process.env.INTERNAL_SERVICE_TOKEN ?? "" },
+        })
+        .catch((err) => logger.error({ err }, "gd lifecycle sweep failed"));
+    }, 60_000);
+
     return app.listen({ port, host: "0.0.0.0" }).then(() => {
       buildSocketServer({
         httpServer: app.server,
