@@ -6,6 +6,27 @@ export interface SpeakerState {
   spokenSeconds: number;
   mutedUntilTs: number | null;
   lastWarningAt: number | null;
+  // set while the user holds the mic; the server times every turn from this, never from a
+  // number the client sends
+  speakingSince?: number | null;
+}
+
+// Seconds of the current turn, measured on the server. Whole seconds, never negative.
+export function elapsedTurnSeconds(speakingSince: number | null | undefined, nowMs: number): number {
+  if (!speakingSince) return 0;
+  return Math.max(0, Math.floor((nowMs - speakingSince) / 1000));
+}
+
+// Who may use the live room: the organizer, or a participant who joined and wasn't removed,
+// and only while the GD hasn't ended or been cancelled.
+export function mayTakePart(
+  gd: { organizerUserId: string; status: string },
+  participant: { status: string } | null,
+  userId: string,
+): boolean {
+  if (gd.status === "completed" || gd.status === "cancelled") return false;
+  if (gd.organizerUserId === userId) return true;
+  return participant !== null && participant.status === "joined";
 }
 
 export interface GdConstants {
