@@ -113,7 +113,13 @@ export class InMemoryGdsRepository implements GdsRepository {
   async list(query: ListGdsQuery): Promise<Gd[]> {
     let all = Array.from(this.gds.values());
     if (query.organizerUserId) all = all.filter((g) => g.organizerUserId === query.organizerUserId);
-    if (query.upcoming) all = all.filter((g) => new Date(g.scheduledAt).getTime() >= Date.now());
+    if (query.upcoming) {
+      all = all.filter(
+        (g) =>
+          (g.status === "scheduled" || g.status === "live") &&
+          new Date(g.scheduledAt).getTime() + g.durationMins * 60_000 > Date.now(),
+      );
+    }
     return all.sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
   }
 

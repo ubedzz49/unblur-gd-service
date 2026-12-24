@@ -75,7 +75,11 @@ export class PostgresGdsRepository implements GdsRepository {
       params.push(query.organizerUserId);
       clauses.push(`organizer_user_id = $${params.length}`);
     }
-    if (query.upcoming) clauses.push(`scheduled_at >= now()`);
+    // upcoming = still open to join: not completed or cancelled, and not past its end yet,
+    // so one that is live right now still shows for latecomers
+    if (query.upcoming) {
+      clauses.push(`status IN ('scheduled', 'live') AND scheduled_at + duration_mins * interval '1 minute' > now()`);
+    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const { rows } = await this.pool.query(`SELECT * FROM gds ${where} ORDER BY scheduled_at ASC`, params);
     return rows.map(rowToGd);
