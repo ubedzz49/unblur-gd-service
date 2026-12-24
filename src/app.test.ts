@@ -124,6 +124,22 @@ describe("GET /gds/:id/join-url", () => {
     expect(meetingClient.mintCalls).toEqual([{ providerRoomId: "fake-room-1", userId: "org-1" }]);
   });
 
+  it("never puts the room link in the GD list or detail, only whether a room exists", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const gdId = (await createGd(app, "org-1")).json().id;
+    await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "org-1" } });
+
+    const detail = await app.inject({ method: "GET", url: `/gds/${gdId}`, headers: { "x-user-id": "stranger" } });
+    const list = await app.inject({ method: "GET", url: "/gds?upcoming=true", headers: { "x-user-id": "stranger" } });
+
+    for (const body of [detail.json(), list.json()[0]]) {
+      expect(body).not.toHaveProperty("joinUrl");
+      expect(body).not.toHaveProperty("providerRoomId");
+      expect(body.hasRoom).toBe(true);
+    }
+  });
+
   it("falls back to the shared link when a personal one can't be minted", async () => {
     const { app, userClient, meetingClient } = build();
     userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
