@@ -3,7 +3,14 @@ import { Server as SocketIoServer, Socket } from "socket.io";
 import jwt from "jsonwebtoken";
 import { Redis } from "ioredis";
 import { GdsRepository } from "../gds/repository.js";
-import { applySpeakStop, canStartSpeaking, computeConstants, shouldWarn, SpeakerState } from "./speaking-rules.js";
+import {
+  applySpeakStop,
+  canStartSpeaking,
+  computeConstants,
+  elapsedTurnSeconds,
+  mayTakePart,
+  SpeakerState,
+} from "./speaking-rules.js";
 import { logger } from "../logger.js";
 
 interface AuthedSocket extends Socket {
@@ -46,9 +53,46 @@ export interface BuildSocketServerDeps {
 // Socket.IO doesn't traverse gateway-core's HTTP middleware chain, so this is the one place in
 // the whole project that verifies a JWT directly rather than trusting a gateway-forwarded
 // header -- a deliberate, narrow exception, not a pattern to copy into any REST route.
+//
+// Speaking time is measured here, not reported by the browser: speak_start stamps the turn,
+// speak_stop (or a disconnect, or the cap timer) closes it and adds the elapsed seconds. The cap
+// and warning timers live in this process; with more than one instance a turn still gets
+// counted correctly on stop, only the automatic cut-off would need a shared scheduler.
 export function buildSocketServer(deps: BuildSocketServerDeps): SocketIoServer {
   const now = deps.now ?? (() => Date.now());
   const io = new SocketIoServer(deps.httpServer, { cors: { origin: "*" } });
+  const turnTimers = new Map<string, NodeJS.Timeout[]>();
+
+  function clearTurnTimers(gdId: string, userId: string) {
+    const key = `${gdId}:${userId}`;
+    for (const t of turnTimers.get(key) ?? []) clearTimeout(t);
+    turnTimers.delete(key);
+  }
+
+  async function broadcastState(gdId: string, maxSpeakPerUserSec: number) {
+    const speakers = await currentSpeakerIds(deps.redis, gdId);
+    const states = await Promise.all(speakers.map((id) => loadSpeakerState(deps.redis, gdId, id)));
+    io.to(`gd:${gdId}`).emit("speaking_state", {
+      speakers: states.map((st) => ({
+        userId: st.userId,
+        spokenSeconds: st.spokenSeconds,
+        limitSeconds: maxSpeakPerUserSec,
+        speakingSince: st.speakingSince ?? null,
+      })),
+      serverNow: now(),
+    });
+  }
+
+  async function endTurn(gdId: string, userId: string) {
+    clearTurnTimers(gdId, userId);
+    const gd = await deps.gdsRepository.findById(gdId);
+    if (!gd) return;
+    const constants = computeConstants(gd.durationMins);
+    const state = await loadSpeakerState(deps.redis, gdId, userId);
+    if (!state.speakingSince) return;
+    await forceStopSpeaking(io, deps, gdId, userId, elapsedTurnSeconds(state.speakingSince, now()), constants, now());
+    await broadcastState(gdId, constants.maxSpeakPerUserSec);
+  }
 
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token as string | undefined;
@@ -65,29 +109,51 @@ export function buildSocketServer(deps: BuildSocketServerDeps): SocketIoServer {
   io.on("connection", (socket) => {
     const authedSocket = socket as AuthedSocket;
     const userId = authedSocket.data.userId;
+    const joinedGds = new Set<string>();
+
+    async function allowed(gdId: string) {
+      const gd = await deps.gdsRepository.findById(gdId);
+      if (!gd) return null;
+      const participant = gd.organizerUserId === userId ? null : await deps.gdsRepository.getParticipant(gdId, userId);
+      return mayTakePart(gd, participant, userId) ? gd : null;
+    }
 
     socket.on("join_gd", async (payload: { gdId?: string }) => {
       const gdId = payload?.gdId;
       if (!gdId) return;
+      const gd = await allowed(gdId);
+      if (!gd) {
+        socket.emit("join_denied", { reason: "not_a_participant" });
+        return;
+      }
       socket.join(`gd:${gdId}`);
-      const gd = await deps.gdsRepository.findById(gdId);
-      if (!gd) return;
-      const speakers = await currentSpeakerIds(deps.redis, gdId);
+      joinedGds.add(gdId);
       const constants = computeConstants(gd.durationMins);
+      const speakers = await currentSpeakerIds(deps.redis, gdId);
       const states = await Promise.all(speakers.map((id) => loadSpeakerState(deps.redis, gdId, id)));
       socket.emit("speaking_state", {
-        speakers: states.map((s) => ({ userId: s.userId, spokenSeconds: s.spokenSeconds, limitSeconds: constants.maxSpeakPerUserSec })),
+        speakers: states.map((st) => ({
+          userId: st.userId,
+          spokenSeconds: st.spokenSeconds,
+          limitSeconds: constants.maxSpeakPerUserSec,
+          speakingSince: st.speakingSince ?? null,
+        })),
+        serverNow: now(),
       });
     });
 
     socket.on("speak_start", async (payload: { gdId?: string }) => {
       const gdId = payload?.gdId;
-      if (!gdId) return;
-      const gd = await deps.gdsRepository.findById(gdId);
-      if (!gd) return;
+      if (!gdId || !joinedGds.has(gdId)) return;
+      const gd = await allowed(gdId);
+      if (!gd) {
+        socket.emit("speak_denied", { reason: "not_a_participant" });
+        return;
+      }
 
       const constants = computeConstants(gd.durationMins);
       const state = await loadSpeakerState(deps.redis, gdId, userId);
+      if (state.speakingSince) return; // already holding the mic
       const speakers = await currentSpeakerIds(deps.redis, gdId);
       const result = canStartSpeaking(state, speakers.length, constants, now());
       if (!result.allowed) {
@@ -95,47 +161,29 @@ export function buildSocketServer(deps: BuildSocketServerDeps): SocketIoServer {
         return;
       }
 
-      const nextSpeakers = Array.from(new Set([...speakers, userId]));
-      await setCurrentSpeakerIds(deps.redis, gdId, nextSpeakers);
-      await saveSpeakerState(deps.redis, gdId, { ...state, lastWarningAt: null });
+      await setCurrentSpeakerIds(deps.redis, gdId, Array.from(new Set([...speakers, userId])));
+      await saveSpeakerState(deps.redis, gdId, { ...state, lastWarningAt: null, speakingSince: now() });
 
-      const states = await Promise.all(nextSpeakers.map((id) => loadSpeakerState(deps.redis, gdId, id)));
-      io.to(`gd:${gdId}`).emit("speaking_state", {
-        speakers: states.map((s) => ({ userId: s.userId, spokenSeconds: s.spokenSeconds, limitSeconds: constants.maxSpeakPerUserSec })),
-      });
+      // cut the turn off at the cap, and warn 10 seconds before it
+      const remainingSec = Math.max(0, constants.maxSpeakPerUserSec - state.spokenSeconds);
+      const timers = [setTimeout(() => void endTurn(gdId, userId), remainingSec * 1000)];
+      if (remainingSec > 10) {
+        timers.push(setTimeout(() => socket.emit("speak_warning", { secondsLeft: 10 }), (remainingSec - 10) * 1000));
+      }
+      turnTimers.set(`${gdId}:${userId}`, timers);
+
+      await broadcastState(gdId, constants.maxSpeakPerUserSec);
     });
 
-    socket.on("speak_tick", async (payload: { gdId?: string; elapsedSeconds?: number }) => {
+    socket.on("speak_stop", async (payload: { gdId?: string }) => {
       const gdId = payload?.gdId;
-      const elapsedSeconds = payload?.elapsedSeconds ?? 1;
-      if (!gdId) return;
-      const gd = await deps.gdsRepository.findById(gdId);
-      if (!gd) return;
-
-      const constants = computeConstants(gd.durationMins);
-      const state = await loadSpeakerState(deps.redis, gdId, userId);
-      const projectedSeconds = state.spokenSeconds + elapsedSeconds;
-
-      if (shouldWarn(projectedSeconds, constants, state.lastWarningAt !== null)) {
-        socket.emit("speak_warning", { secondsLeft: Math.max(0, constants.maxSpeakPerUserSec - projectedSeconds) });
-        await saveSpeakerState(deps.redis, gdId, { ...state, lastWarningAt: now() });
-      }
-
-      if (projectedSeconds >= constants.maxSpeakPerUserSec) {
-        await forceStopSpeaking(io, deps, gdId, userId, elapsedSeconds, constants, now());
-      } else {
-        await saveSpeakerState(deps.redis, gdId, { ...state, spokenSeconds: projectedSeconds });
-        await deps.gdsRepository.setSpokenSeconds(gdId, userId, projectedSeconds);
-      }
+      if (!gdId || !joinedGds.has(gdId)) return;
+      await endTurn(gdId, userId);
     });
 
-    socket.on("speak_stop", async (payload: { gdId?: string; elapsedSeconds?: number }) => {
-      const gdId = payload?.gdId;
-      if (!gdId) return;
-      const gd = await deps.gdsRepository.findById(gdId);
-      if (!gd) return;
-      const constants = computeConstants(gd.durationMins);
-      await forceStopSpeaking(io, deps, gdId, userId, payload?.elapsedSeconds ?? 0, constants, now());
+    // a closed tab or dropped connection must not keep holding a speaking slot
+    socket.on("disconnect", () => {
+      for (const gdId of joinedGds) void endTurn(gdId, userId);
     });
 
     socket.on("remove", async (payload: { gdId?: string; userId?: string }) => {
@@ -145,6 +193,7 @@ export function buildSocketServer(deps: BuildSocketServerDeps): SocketIoServer {
       const gd = await deps.gdsRepository.findById(gdId);
       if (!gd || gd.organizerUserId !== userId) return;
 
+      await endTurn(gdId, targetUserId);
       await deps.gdsRepository.removeParticipant(gdId, targetUserId);
       const speakers = await currentSpeakerIds(deps.redis, gdId);
       await setCurrentSpeakerIds(deps.redis, gdId, speakers.filter((id) => id !== targetUserId));
@@ -174,6 +223,7 @@ async function forceStopSpeaking(
     spokenSeconds: result.spokenSeconds,
     mutedUntilTs: result.mutedUntilTs,
     lastWarningAt: null,
+    speakingSince: null,
   });
   await deps.gdsRepository.setSpokenSeconds(gdId, userId, result.spokenSeconds);
 
