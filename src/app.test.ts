@@ -232,10 +232,12 @@ describe("voting and results", () => {
     ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
     ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
     ctx.userClient.eligibilityByUser.set("speaker-b", { canOrganizeGD: false, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("voter-1", { canOrganizeGD: false, canAttendGD: true });
     const createRes = await createGd(ctx.app, "org-1", { entryFeeCents: 0 });
     const gdId = createRes.json().id;
     await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
     await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-b" } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "voter-1" } });
     await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 120);
     await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-b", 60);
     await ctx.app.inject({
@@ -287,6 +289,31 @@ describe("voting and results", () => {
     expect(byUser["speaker-b"]).toBe(15);
   });
 
+  it("only lets people in the gd vote, for other people in it, once each", async () => {
+    const { app, gdId } = await setupCompletedGd();
+    const vote = (user: string, payload: Record<string, string>) =>
+      app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": user }, payload });
+    expect((await vote("outsider", { firstUserId: "speaker-a" })).statusCode).toBe(403);
+    expect((await vote("voter-1", { firstUserId: "voter-1" })).statusCode).toBe(400);
+    expect((await vote("voter-1", { firstUserId: "speaker-a", secondUserId: "speaker-a" })).statusCode).toBe(400);
+    expect((await vote("voter-1", { firstUserId: "stranger" })).statusCode).toBe(400);
+    expect((await vote("voter-1", { firstUserId: "speaker-a", thirdUserId: "speaker-b" })).statusCode).toBe(400);
+    // a small group can rank fewer than three
+    expect((await vote("voter-1", { firstUserId: "speaker-a" })).statusCode).toBe(201);
+  });
+
+  it("lists who took part, and whether the viewer has voted, to members only", async () => {
+    const { app, gdId } = await setupCompletedGd();
+    const list = (user: string) => app.inject({ method: "GET", url: `/gds/${gdId}/participants`, headers: { "x-user-id": user } });
+    expect((await list("outsider")).statusCode).toBe(403);
+    const before = (await list("voter-1")).json();
+    expect(before.organizerUserId).toBe("org-1");
+    expect(before.participants.map((p: { userId: string }) => p.userId).sort()).toEqual(["speaker-a", "speaker-b", "voter-1"]);
+    expect(before.viewerVoted).toBe(false);
+    await app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "voter-1" }, payload: { firstUserId: "speaker-a" } });
+    expect((await list("voter-1")).json().viewerVoted).toBe(true);
+  });
+
   it("credits minutes_listener to every attendee right at completion, before any voting happens", async () => {
     const { userClient } = await setupCompletedGd();
     // setupCompletedGd calls /internal/gds/:id/complete with zero votes cast yet -- voting opens
@@ -318,10 +345,12 @@ describe("POST /internal/gds/:id/tally-points", () => {
     ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
     ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
     ctx.userClient.eligibilityByUser.set("speaker-b", { canOrganizeGD: false, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("voter-1", { canOrganizeGD: false, canAttendGD: true });
     const createRes = await createGd(ctx.app, "org-1", { entryFeeCents: 0 });
     const gdId = createRes.json().id;
     await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
     await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-b" } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "voter-1" } });
     await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 120);
     await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-b", 60);
 
