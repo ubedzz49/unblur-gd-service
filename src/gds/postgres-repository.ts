@@ -202,4 +202,35 @@ export class PostgresGdsRepository implements GdsRepository {
       rankInGd: row.rank_in_gd,
     }));
   }
+
+  async listDueToStart(now: Date): Promise<Gd[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM gds WHERE status = 'scheduled' AND scheduled_at <= $1
+         AND scheduled_at + duration_mins * interval '1 minute' > $1`,
+      [now.toISOString()],
+    );
+    return rows.map(rowToGd);
+  }
+
+  async listDueToFinish(now: Date): Promise<Gd[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM gds WHERE status IN ('scheduled', 'live')
+         AND scheduled_at + duration_mins * interval '1 minute' <= $1`,
+      [now.toISOString()],
+    );
+    return rows.map(rowToGd);
+  }
+
+  async listDueForTally(votingClosedBefore: Date): Promise<Gd[]> {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM gds WHERE status = 'completed' AND points_tallied_at IS NULL
+         AND scheduled_at + duration_mins * interval '1 minute' <= $1`,
+      [votingClosedBefore.toISOString()],
+    );
+    return rows.map(rowToGd);
+  }
+
+  async markPointsTallied(id: string): Promise<void> {
+    await this.pool.query("UPDATE gds SET points_tallied_at = now() WHERE id = $1", [id]);
+  }
 }

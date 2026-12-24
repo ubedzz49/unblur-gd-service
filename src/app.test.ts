@@ -460,3 +460,66 @@ describe("log level management", () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe("POST /internal/gds/sweep", () => {
+  const sweep = (app: FastifyInstance) =>
+    app.inject({ method: "POST", url: "/internal/gds/sweep", headers: { "x-internal-service-token": TOKEN } });
+
+  async function gdWithTwoPeople(startOffsetMs: number) {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    ctx.userClient.eligibilityByUser.set("p-1", { canOrganizeGD: false, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("p-2", { canOrganizeGD: false, canAttendGD: true });
+    // created in the future (joining needs a scheduled GD), then moved to the wanted start
+    const created = await createGd(ctx.app, "org-1", { durationMins: 30, entryFeeCents: 0 });
+    const gdId = created.json().id as string;
+    for (const user of ["p-1", "p-2"]) {
+      await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": user } });
+    }
+    const gd = (await ctx.gdsRepository.findById(gdId))!;
+    (gd as { scheduledAt: string }).scheduledAt = new Date(Date.now() + startOffsetMs).toISOString();
+    return { ...ctx, gdId };
+  }
+
+  it("needs the internal token", async () => {
+    const { app } = build();
+    expect((await app.inject({ method: "POST", url: "/internal/gds/sweep" })).statusCode).toBe(401);
+  });
+
+  it("leaves a GD that hasn't started alone", async () => {
+    const { app, gdsRepository, gdId } = await gdWithTwoPeople(10 * 60_000);
+    expect((await sweep(app)).json()).toMatchObject({ started: 0, completed: 0, tallied: 0 });
+    expect((await gdsRepository.findById(gdId))!.status).toBe("scheduled");
+  });
+
+  it("marks a GD live once it starts", async () => {
+    const { app, gdsRepository, gdId } = await gdWithTwoPeople(-5 * 60_000);
+    expect((await sweep(app)).json()).toMatchObject({ started: 1, completed: 0 });
+    expect((await gdsRepository.findById(gdId))!.status).toBe("live");
+  });
+
+  it("completes a GD whose time is up, credits listeners and opens voting", async () => {
+    const { app, gdsRepository, userClient, notificationClient, gdId } = await gdWithTwoPeople(-31 * 60_000);
+    expect((await sweep(app)).json()).toMatchObject({ completed: 1 });
+    expect((await gdsRepository.findById(gdId))!.status).toBe("completed");
+    expect(userClient.minutesListenerCalls).toEqual([
+      { userId: "p-1", minutes: 30 },
+      { userId: "p-2", minutes: 30 },
+    ]);
+    const voting = notificationClient.calls.filter((c) => c.type === "gd_voting_open");
+    expect(voting.map((c) => c.userId).sort()).toEqual(["p-1", "p-2"]);
+    // a second sweep doesn't complete it again
+    expect((await sweep(app)).json()).toMatchObject({ completed: 0 });
+    expect(userClient.minutesListenerCalls).toHaveLength(2);
+  });
+
+  it("tallies points once voting closes, exactly once, even with no votes", async () => {
+    const { app, gdsRepository, gdId } = await gdWithTwoPeople(-31 * 60_000);
+    await sweep(app); // completes
+    expect((await sweep(app)).json()).toMatchObject({ tallied: 0 }); // voting still open
+    const gd = (await gdsRepository.findById(gdId))!;
+    (gd as { scheduledAt: string }).scheduledAt = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    expect((await sweep(app)).json()).toMatchObject({ tallied: 1 });
+    expect((await sweep(app)).json()).toMatchObject({ tallied: 0 });
+  });
+});

@@ -75,6 +75,16 @@ export interface GdsRepository {
 
   saveSpeakerPoints(gdId: string, results: { userId: string; points: number; rankInGd: 1 | 2 | 3 }[]): Promise<void>;
   listSpeakerPoints(gdId: string): Promise<SpeakerPoints[]>;
+
+  // lifecycle sweep
+  listDueToStart(now: Date): Promise<Gd[]>;
+  listDueToFinish(now: Date): Promise<Gd[]>;
+  listDueForTally(votingClosedBefore: Date): Promise<Gd[]>;
+  markPointsTallied(id: string): Promise<void>;
+}
+
+export function gdEndsAt(gd: Pick<Gd, "scheduledAt" | "durationMins">): number {
+  return new Date(gd.scheduledAt).getTime() + gd.durationMins * 60_000;
 }
 
 // test-only
@@ -83,6 +93,7 @@ export class InMemoryGdsRepository implements GdsRepository {
   private participants = new Map<string, Participant>();
   private votes: Vote[] = [];
   private speakerPoints: SpeakerPoints[] = [];
+  private tallied = new Set<string>();
   private nextId = 1;
 
   async create(input: CreateGdInput): Promise<Gd> {
@@ -205,5 +216,27 @@ export class InMemoryGdsRepository implements GdsRepository {
 
   async listSpeakerPoints(gdId: string): Promise<SpeakerPoints[]> {
     return this.speakerPoints.filter((sp) => sp.gdId === gdId);
+  }
+
+  async listDueToStart(now: Date): Promise<Gd[]> {
+    return Array.from(this.gds.values()).filter(
+      (g) => g.status === "scheduled" && new Date(g.scheduledAt).getTime() <= now.getTime() && gdEndsAt(g) > now.getTime(),
+    );
+  }
+
+  async listDueToFinish(now: Date): Promise<Gd[]> {
+    return Array.from(this.gds.values()).filter(
+      (g) => (g.status === "scheduled" || g.status === "live") && gdEndsAt(g) <= now.getTime(),
+    );
+  }
+
+  async listDueForTally(votingClosedBefore: Date): Promise<Gd[]> {
+    return Array.from(this.gds.values()).filter(
+      (g) => g.status === "completed" && !this.tallied.has(g.id) && gdEndsAt(g) <= votingClosedBefore.getTime(),
+    );
+  }
+
+  async markPointsTallied(id: string): Promise<void> {
+    this.tallied.add(id);
   }
 }
