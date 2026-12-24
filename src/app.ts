@@ -8,6 +8,7 @@ import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { tallyPoints } from "./gds/points.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
+import { clock } from "./clock.js";
 
 // The stored room link opens the room for whoever holds it (with LiveKit it carries a guest
 // token), so user-facing reads never include it: participants get their own link from
@@ -38,6 +39,8 @@ interface RemoveBody {
 }
 
 const DEFAULT_ORGANIZER_FEE_CENTS = Number(process.env.GD_ORGANIZER_FEE_CENTS ?? 30000);
+// how long voting stays open after a GD ends before points are tallied
+const VOTING_HOURS = Number(process.env.GD_VOTING_HOURS ?? 24);
 
 export function buildApp(
   gdsRepository: GdsRepository = new InMemoryGdsRepository(),
@@ -324,32 +327,27 @@ export function buildApp(
     return reply.send({ results: ranked });
   });
 
-  // internal: marks completed, persists final spoken-seconds snapshot (passed in by the
-  // realtime layer, which owns live state in Redis), credits minutes_listener for attendees,
-  // ends the room, and triggers AI notes for organizer + every participant with the toggle
-  // enabled. Deliberately does NOT tally votes/gd_points here -- per the spec, voting opens
-  // for N hours AFTER the gd ends, so votes don't exist yet at completion time. See
-  // /internal/gds/:id/tally-points, called separately once the voting window closes.
-  app.post<{ Params: { id: string } }>("/internal/gds/:id/complete", async (request, reply) => {
-    const gd = await gdsRepository.findById(request.params.id);
-    if (!gd) return reply.code(404).send({ error: "gd not found" });
-    if (gd.status === "completed" || gd.status === "cancelled") {
-      return reply.send(gd);
-    }
+  // Marks a GD completed: ends the room, credits minutes_listener for attendees, triggers AI
+  // notes for everyone with them on, and tells participants voting is open. Votes aren't
+  // tallied here: voting stays open for GD_VOTING_HOURS after the end (see tallyGd).
+  async function completeGd(gd: Gd): Promise<Gd | null> {
+    if (gd.status === "completed" || gd.status === "cancelled") return gd;
 
     if (gd.providerRoomId) {
-      await meetingClient.endRoom(gd.providerRoomId);
+      try {
+        await meetingClient.endRoom(gd.providerRoomId);
+      } catch (err) {
+        app.log.warn({ gdId: gd.id, err }, "couldn't end the gd room, completing anyway");
+      }
     }
     const updated = await gdsRepository.update(gd.id, { status: "completed" });
 
-    const participants = await gdsRepository.listParticipants(gd.id);
+    const participants = (await gdsRepository.listParticipants(gd.id)).filter((p) => p.status !== "removed");
     for (const p of participants) {
-      if (p.status !== "removed") {
-        await userClient.incrementMinutesListener(p.userId, gd.durationMins);
-      }
+      await userClient.incrementMinutesListener(p.userId, gd.durationMins);
     }
 
-    const participantUserIds = [gd.organizerUserId, ...participants.filter((p) => p.status !== "removed").map((p) => p.userId)];
+    const participantUserIds = [gd.organizerUserId, ...participants.map((p) => p.userId)];
     const enabledUserIds = await userClient.getAiNotesEnabledUserIds(participantUserIds);
     if (enabledUserIds.length > 0) {
       await aiNotesClient.trigger({
@@ -360,30 +358,37 @@ export function buildApp(
       });
     }
 
-    request.log.info({ gdId: gd.id }, "gd completed");
-    return reply.send(updated);
-  });
-
-  // internal: called once the voting window (opened for N hours after the gd ends) closes --
-  // tallies gd_votes into gd_speaker_points for the top 3 and credits gd_points on User Service.
-  // Idempotent: re-running after points are already saved just overwrites with the same tally,
-  // no double-crediting risk since incrementGdPoints would still add twice on a raw re-run --
-  // guarded here by refusing a second call once points already exist for this gd.
-  app.post<{ Params: { id: string } }>("/internal/gds/:id/tally-points", async (request, reply) => {
-    const gd = await gdsRepository.findById(request.params.id);
-    if (!gd) return reply.code(404).send({ error: "gd not found" });
-    if (gd.status !== "completed") {
-      return reply.code(409).send({ error: "gd must be completed before points can be tallied" });
+    for (const p of participants) {
+      await notificationClient
+        .notify({
+          userId: p.userId,
+          type: "gd_voting_open",
+          referenceType: "gd",
+          referenceId: gd.id,
+          title: "Vote for the best speakers",
+          body: `"${gd.topic}" has ended. Rank the three people who spoke best; votes build everyone's GD score.`,
+        })
+        .catch((err) => app.log.warn({ gdId: gd.id, err }, "voting-open notification failed"));
     }
 
+    app.log.info({ gdId: gd.id }, "gd completed");
+    return updated;
+  }
+
+  // Tallies votes into gd_speaker_points for the top 3 and credits gd_points on User Service.
+  // Runs once per GD: refuses a second run once points exist, and marks the GD tallied even
+  // when nobody voted so the sweep stops looking at it.
+  async function tallyGd(gd: Gd) {
     const existing = await gdsRepository.listSpeakerPoints(gd.id);
     if (existing.length > 0) {
-      return reply.send({ alreadyTallied: true, results: existing });
+      await gdsRepository.markPointsTallied(gd.id);
+      return { alreadyTallied: true, results: existing };
     }
 
     const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
     if (votes.length === 0) {
-      return reply.send({ alreadyTallied: false, results: [] });
+      await gdsRepository.markPointsTallied(gd.id);
+      return { alreadyTallied: false, results: [] };
     }
 
     const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
@@ -400,9 +405,50 @@ export function buildApp(
     for (const t of top3) {
       await userClient.incrementGdPoints(t.userId, t.points);
     }
+    await gdsRepository.markPointsTallied(gd.id);
 
-    request.log.info({ gdId: gd.id, top3: top3.map((t) => t.userId) }, "gd points tallied");
-    return reply.send({ alreadyTallied: false, results: top3 });
+    app.log.info({ gdId: gd.id, top3: top3.map((t) => t.userId) }, "gd points tallied");
+    return { alreadyTallied: false, results: top3 };
+  }
+
+  app.post<{ Params: { id: string } }>("/internal/gds/:id/complete", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    return reply.send(await completeGd(gd));
+  });
+
+  app.post<{ Params: { id: string } }>("/internal/gds/:id/tally-points", async (request, reply) => {
+    const gd = await gdsRepository.findById(request.params.id);
+    if (!gd) return reply.code(404).send({ error: "gd not found" });
+    if (gd.status !== "completed") {
+      return reply.code(409).send({ error: "gd must be completed before points can be tallied" });
+    }
+    return reply.send(await tallyGd(gd));
+  });
+
+  // The lifecycle, run every minute by index.ts: GDs whose time is up are completed, ones that
+  // have started go live, and ones whose voting window has closed get their points tallied.
+  // Each GD is handled on its own, so one failure doesn't hold up the rest.
+  app.post("/internal/gds/sweep", async (_request, reply) => {
+    const now = new Date(clock.now());
+    const summary = { started: 0, completed: 0, tallied: 0, failed: 0 };
+    const each = async (gds: Gd[], step: (gd: Gd) => Promise<unknown>, key: "started" | "completed" | "tallied") => {
+      for (const gd of gds) {
+        try {
+          await step(gd);
+          summary[key]++;
+        } catch (err) {
+          summary.failed++;
+          app.log.error({ gdId: gd.id, err }, `gd sweep: ${key} step failed`);
+        }
+      }
+    };
+    await each(await gdsRepository.listDueToFinish(now), completeGd, "completed");
+    await each(await gdsRepository.listDueToStart(now), (gd) => gdsRepository.update(gd.id, { status: "live" }), "started");
+    const votingClosedBefore = new Date(now.getTime() - VOTING_HOURS * 3_600_000);
+    await each(await gdsRepository.listDueForTally(votingClosedBefore), tallyGd, "tallied");
+    if (summary.started + summary.completed + summary.tallied + summary.failed > 0) app.log.info(summary, "gd sweep");
+    return reply.send(summary);
   });
 
   // internal: called by the realtime (Socket.IO) layer to persist a live spoken-seconds update
