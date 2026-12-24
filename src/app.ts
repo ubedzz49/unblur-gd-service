@@ -9,6 +9,9 @@ import { tallyPoints } from "./gds/points.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
 
+// how long after the scheduled end a personal join link still works
+const JOIN_GRACE_MINS = 30;
+
 interface CreateGdBody {
   topic?: string;
   scheduledAt?: string;
@@ -224,12 +227,26 @@ export function buildApp(
       }
     }
 
-    if (!gd.joinUrl) {
+    let joinUrl = gd.joinUrl;
+    let providerRoomId = gd.providerRoomId;
+    if (!joinUrl) {
       const room = await meetingClient.createRoom(gd.id, gd.durationMins);
       await gdsRepository.setJoinUrl(gd.id, room.joinUrl, room.providerRoomId);
-      return reply.send({ joinUrl: room.joinUrl });
+      joinUrl = room.joinUrl;
+      providerRoomId = room.providerRoomId;
     }
-    return reply.send({ joinUrl: gd.joinUrl });
+    if (!providerRoomId) return reply.send({ joinUrl });
+
+    // each caller gets their own link; the shared one is only a fallback if minting fails
+    const expiresAt = new Date(
+      new Date(gd.scheduledAt).getTime() + (gd.durationMins + JOIN_GRACE_MINS) * 60_000,
+    ).toISOString();
+    try {
+      return reply.send({ joinUrl: await meetingClient.mintJoinToken(providerRoomId, joinUrl, userId, expiresAt) });
+    } catch (err) {
+      request.log.warn({ gdId: gd.id, err }, "minting a personal join link failed, sending the shared one");
+      return reply.send({ joinUrl });
+    }
   });
 
   app.post<{ Params: { id: string }; Body: RemoveBody }>("/gds/:id/remove", async (request, reply) => {
