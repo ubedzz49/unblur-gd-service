@@ -101,6 +101,33 @@ describe("POST /gds/:id/join", () => {
   });
 });
 
+describe("GET /gds/:id", () => {
+  it("tells the caller whether they joined", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const gdId = (await createGd(app, "org-1")).json().id;
+    await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+
+    const mine = await app.inject({ method: "GET", url: `/gds/${gdId}`, headers: { "x-user-id": "attendee-1" } });
+    const other = await app.inject({ method: "GET", url: `/gds/${gdId}`, headers: { "x-user-id": "someone-else" } });
+    expect(mine.json().viewerJoined).toBe(true);
+    expect(other.json().viewerJoined).toBe(false);
+  });
+
+  it("does not count a removed participant as joined", async () => {
+    const { app, userClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    userClient.eligibilityByUser.set("attendee-1", { canOrganizeGD: false, canAttendGD: true });
+    const gdId = (await createGd(app, "org-1")).json().id;
+    await app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "attendee-1" } });
+    await app.inject({ method: "POST", url: `/gds/${gdId}/remove`, headers: { "x-user-id": "org-1" }, payload: { userId: "attendee-1" } });
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}`, headers: { "x-user-id": "attendee-1" } });
+    expect(res.json().viewerJoined).toBe(false);
+  });
+});
+
 describe("GET /gds/:id/join-url", () => {
   it("creates the room lazily and stores join_url", async () => {
     const { app, userClient, meetingClient } = build();
