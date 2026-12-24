@@ -114,6 +114,27 @@ describe("GET /gds/:id/join-url", () => {
     expect(meetingClient.createCalls).toHaveLength(1);
   });
 
+  it("gives each caller their own link to the one room", async () => {
+    const { app, userClient, meetingClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const gdId = (await createGd(app, "org-1")).json().id;
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "org-1" } });
+    expect(res.json().joinUrl).toContain("fake-token-org-1");
+    expect(meetingClient.mintCalls).toEqual([{ providerRoomId: "fake-room-1", userId: "org-1" }]);
+  });
+
+  it("falls back to the shared link when a personal one can't be minted", async () => {
+    const { app, userClient, meetingClient } = build();
+    userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
+    const gdId = (await createGd(app, "org-1")).json().id;
+    meetingClient.failMint = true;
+
+    const res = await app.inject({ method: "GET", url: `/gds/${gdId}/join-url`, headers: { "x-user-id": "org-1" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().joinUrl).toBe("https://meet.fake/fake-room-1");
+  });
+
   it("403s a non-participant, non-organizer", async () => {
     const { app, userClient } = build();
     userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: false });
