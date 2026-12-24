@@ -1,5 +1,5 @@
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { InMemoryGdsRepository, GdsRepository, DuplicateParticipantError, DuplicateVoteError } from "./gds/repository.js";
+import { InMemoryGdsRepository, Gd, GdsRepository, DuplicateParticipantError, DuplicateVoteError } from "./gds/repository.js";
 import { UserClient, FakeUserClient } from "./users/client.js";
 import { PaymentClient, FakePaymentClient } from "./payments/client.js";
 import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
@@ -8,6 +8,14 @@ import { AiNotesClient, FakeAiNotesClient } from "./ainotes/client.js";
 import { tallyPoints } from "./gds/points.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
 import { logger } from "./logger.js";
+
+// The stored room link opens the room for whoever holds it (with LiveKit it carries a guest
+// token), so user-facing reads never include it: participants get their own link from
+// join-url, which checks they joined first. hasRoom tells the UI whether a room exists yet.
+export function toPublicGd(gd: Gd): Omit<Gd, "joinUrl" | "providerRoomId"> & { hasRoom: boolean } {
+  const { joinUrl, providerRoomId: _providerRoomId, ...rest } = gd;
+  return { ...rest, hasRoom: joinUrl !== null };
+}
 
 // how long after the scheduled end a personal join link still works
 const JOIN_GRACE_MINS = 30;
@@ -157,13 +165,13 @@ export function buildApp(
 
   app.get<{ Querystring: { upcoming?: string; organizerUserId?: string } }>("/gds", async (request) => {
     const { upcoming, organizerUserId } = request.query ?? {};
-    return gdsRepository.list({ upcoming: upcoming === "true", organizerUserId });
+    return (await gdsRepository.list({ upcoming: upcoming === "true", organizerUserId })).map(toPublicGd);
   });
 
   app.get<{ Params: { id: string } }>("/gds/:id", async (request, reply) => {
     const gd = await gdsRepository.findById(request.params.id);
     if (!gd) return reply.code(404).send({ error: "gd not found" });
-    return gd;
+    return toPublicGd(gd);
   });
 
   app.post<{ Params: { id: string } }>("/gds/:id/join", async (request, reply) => {
