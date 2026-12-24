@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { applySpeakStop, canStartSpeaking, computeConstants, shouldWarn } from "./speaking-rules.js";
+import { applySpeakStop, canStartSpeaking, computeConstants, elapsedTurnSeconds, mayTakePart, shouldWarn } from "./speaking-rules.js";
 
 describe("computeConstants", () => {
   it("derives the 1/10 speak cap and 2/10 mute penalty from total duration", () => {
@@ -69,5 +69,26 @@ describe("applySpeakStop", () => {
     const result = applySpeakStop(170, 10, constants, 1000);
     expect(result.spokenSeconds).toBe(180);
     expect(result.exceededLimit).toBe(true);
+  });
+});
+
+describe("elapsedTurnSeconds", () => {
+  it("counts whole seconds since the turn started, never negative", () => {
+    expect(elapsedTurnSeconds(1_000, 8_900)).toBe(7);
+    expect(elapsedTurnSeconds(null, 8_900)).toBe(0);
+    expect(elapsedTurnSeconds(9_000, 8_000)).toBe(0);
+  });
+});
+
+describe("mayTakePart", () => {
+  const gd = { organizerUserId: "org-1", status: "live" };
+  it("lets in the organizer and joined participants only", () => {
+    expect(mayTakePart(gd, null, "org-1")).toBe(true);
+    expect(mayTakePart(gd, { status: "joined" }, "p-1")).toBe(true);
+    expect(mayTakePart(gd, { status: "removed" }, "p-1")).toBe(false);
+    expect(mayTakePart(gd, null, "stranger")).toBe(false);
+  });
+  it("closes the room once the GD has ended", () => {
+    expect(mayTakePart({ ...gd, status: "completed" }, null, "org-1")).toBe(false);
   });
 });
