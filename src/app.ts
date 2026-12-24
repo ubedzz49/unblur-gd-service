@@ -169,9 +169,12 @@ export function buildApp(
   });
 
   app.get<{ Params: { id: string } }>("/gds/:id", async (request, reply) => {
+    const userId = request.headers["x-user-id"] as string | undefined;
     const gd = await gdsRepository.findById(request.params.id);
     if (!gd) return reply.code(404).send({ error: "gd not found" });
-    return toPublicGd(gd);
+    // so the page shows the caller as joined after a reload, not the join button again
+    const participant = userId ? await gdsRepository.getParticipant(gd.id, userId) : null;
+    return { ...toPublicGd(gd), viewerJoined: participant !== null && participant.status !== "removed" };
   });
 
   app.post<{ Params: { id: string } }>("/gds/:id/join", async (request, reply) => {
