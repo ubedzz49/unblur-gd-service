@@ -483,6 +483,11 @@ export function buildApp(
     return reply.send(summary);
   });
 
+  // internal: one person's record across finished GDs, for their public communication profile
+  app.get<{ Params: { userId: string } }>("/internal/users/:userId/gd-stats", async (request) => {
+    return gdsRepository.userStats(request.params.userId);
+  });
+
   // internal: called by the realtime (Socket.IO) layer to persist a live spoken-seconds update
   // without going through the user-facing auth hooks
   app.post<{ Params: { id: string; userId: string }; Body: { spokenSeconds?: number } }>(

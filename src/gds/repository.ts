@@ -55,6 +55,16 @@ export interface ListGdsQuery {
   organizerUserId?: string;
 }
 
+// A person's record across finished GDs, for their public communication profile.
+export interface UserGdStats {
+  discussions: number;
+  organised: number;
+  topThreeFinishes: number;
+  firstPlaces: number;
+  spokenSeconds: number;
+  points: number;
+}
+
 export class DuplicateParticipantError extends Error {}
 export class DuplicateVoteError extends Error {}
 
@@ -84,6 +94,8 @@ export interface GdsRepository {
   listDueToFinish(now: Date): Promise<Gd[]>;
   listDueForTally(votingClosedBefore: Date): Promise<Gd[]>;
   markPointsTallied(id: string): Promise<void>;
+
+  userStats(userId: string): Promise<UserGdStats>;
 }
 
 // Speaking time of everyone who could be voted for: the organiser and each participant.
@@ -252,5 +264,21 @@ export class InMemoryGdsRepository implements GdsRepository {
 
   async markPointsTallied(id: string): Promise<void> {
     this.tallied.add(id);
+  }
+
+  async userStats(userId: string): Promise<UserGdStats> {
+    const completed = [...this.gds.values()].filter((g) => g.status === "completed");
+    const completedIds = new Set(completed.map((g) => g.id));
+    const joined = [...this.participants.values()].filter((p) => p.userId === userId && p.status !== "removed" && completedIds.has(p.gdId));
+    const organised = completed.filter((g) => g.organizerUserId === userId);
+    const mine = this.speakerPoints.filter((sp) => sp.userId === userId);
+    return {
+      discussions: joined.length + organised.length,
+      organised: organised.length,
+      topThreeFinishes: mine.length,
+      firstPlaces: mine.filter((sp) => sp.rankInGd === 1).length,
+      spokenSeconds: joined.reduce((n, p) => n + p.spokenSeconds, 0) + organised.reduce((n, g) => n + g.organizerSpokenSeconds, 0),
+      points: mine.reduce((n, sp) => n + sp.points, 0),
+    };
   }
 }

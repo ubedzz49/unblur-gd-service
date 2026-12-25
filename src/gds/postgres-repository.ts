@@ -8,6 +8,7 @@ import {
   ListGdsQuery,
   Participant,
   SpeakerPoints,
+  UserGdStats,
   Vote,
 } from "./repository.js";
 
@@ -239,5 +240,32 @@ export class PostgresGdsRepository implements GdsRepository {
 
   async markPointsTallied(id: string): Promise<void> {
     await this.pool.query("UPDATE gds SET points_tallied_at = now() WHERE id = $1", [id]);
+  }
+
+  // one round trip: each figure is a scalar subquery over its own index
+  // (gd_participants by user, gds by organiser, gd_speaker_points by user)
+  async userStats(userId: string): Promise<UserGdStats> {
+    const { rows } = await this.pool.query(
+      `SELECT
+         (SELECT count(*) FROM gd_participants p JOIN gds g ON g.id = p.gd_id
+            WHERE p.user_id = $1 AND p.status <> 'removed' AND g.status = 'completed') AS joined,
+         (SELECT count(*) FROM gds WHERE organizer_user_id = $1 AND status = 'completed') AS organised,
+         (SELECT count(*) FROM gd_speaker_points WHERE user_id = $1) AS top_three,
+         (SELECT count(*) FROM gd_speaker_points WHERE user_id = $1 AND rank_in_gd = 1) AS firsts,
+         (SELECT coalesce(sum(p.spoken_seconds), 0) FROM gd_participants p JOIN gds g ON g.id = p.gd_id
+            WHERE p.user_id = $1 AND p.status <> 'removed' AND g.status = 'completed') AS joined_seconds,
+         (SELECT coalesce(sum(organizer_spoken_seconds), 0) FROM gds WHERE organizer_user_id = $1 AND status = 'completed') AS organised_seconds,
+         (SELECT coalesce(sum(points), 0) FROM gd_speaker_points WHERE user_id = $1) AS points`,
+      [userId],
+    );
+    const r = rows[0];
+    return {
+      discussions: Number(r.joined) + Number(r.organised),
+      organised: Number(r.organised),
+      topThreeFinishes: Number(r.top_three),
+      firstPlaces: Number(r.firsts),
+      spokenSeconds: Number(r.joined_seconds) + Number(r.organised_seconds),
+      points: Number(r.points),
+    };
   }
 }
