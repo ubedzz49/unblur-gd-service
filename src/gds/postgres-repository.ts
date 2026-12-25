@@ -23,6 +23,7 @@ function rowToGd(row: Record<string, unknown>): Gd {
     joinUrl: (row.join_url as string | null) ?? null,
     providerRoomId: (row.provider_room_id as string | null) ?? null,
     status: row.status as Gd["status"],
+    organizerSpokenSeconds: Number(row.organizer_spoken_seconds ?? 0),
     createdAt: (row.created_at as Date).toISOString(),
     updatedAt: (row.updated_at as Date).toISOString(),
   };
@@ -145,11 +146,17 @@ export class PostgresGdsRepository implements GdsRepository {
   }
 
   async setSpokenSeconds(gdId: string, userId: string, spokenSeconds: number): Promise<void> {
-    await this.pool.query("UPDATE gd_participants SET spoken_seconds = $1 WHERE gd_id = $2 AND user_id = $3", [
-      spokenSeconds,
-      gdId,
-      userId,
-    ]);
+    const { rowCount } = await this.pool.query(
+      "UPDATE gd_participants SET spoken_seconds = $1 WHERE gd_id = $2 AND user_id = $3",
+      [spokenSeconds, gdId, userId],
+    );
+    if (rowCount === 0) {
+      await this.pool.query("UPDATE gds SET organizer_spoken_seconds = $1 WHERE id = $2 AND organizer_user_id = $3", [
+        spokenSeconds,
+        gdId,
+        userId,
+      ]);
+    }
   }
 
   async createVote(gdId: string, voterUserId: string, rank: 1 | 2 | 3, votedUserId: string): Promise<Vote> {
