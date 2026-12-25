@@ -1,5 +1,5 @@
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { InMemoryGdsRepository, Gd, GdsRepository, DuplicateParticipantError, DuplicateVoteError } from "./gds/repository.js";
+import { InMemoryGdsRepository, Gd, GdsRepository, DuplicateParticipantError, DuplicateVoteError, speakingTimes } from "./gds/repository.js";
 import { UserClient, FakeUserClient } from "./users/client.js";
 import { PaymentClient, FakePaymentClient } from "./payments/client.js";
 import { MeetingClient, FakeMeetingClient } from "./meetings/client.js";
@@ -303,6 +303,7 @@ export function buildApp(
     const votes = await gdsRepository.listVotes(gd.id);
     return reply.send({
       organizerUserId: gd.organizerUserId,
+      organizerSpokenSeconds: gd.organizerSpokenSeconds,
       participants: participants.map((p) => ({ userId: p.userId, spokenSeconds: p.spokenSeconds })),
       viewerVoted: votes.some((v) => v.voterUserId === userId),
     });
@@ -348,7 +349,7 @@ export function buildApp(
     if (!gd) return reply.code(404).send({ error: "gd not found" });
 
     const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
-    const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
+    const spokenSecondsByUserId = speakingTimes(gd, participants);
     const totals = tallyPoints(
       votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
       gd.durationMins * 60,
@@ -422,7 +423,7 @@ export function buildApp(
       return { alreadyTallied: false, results: [] };
     }
 
-    const spokenSecondsByUserId = new Map(participants.map((p) => [p.userId, p.spokenSeconds]));
+    const spokenSecondsByUserId = speakingTimes(gd, participants);
     const totals = tallyPoints(
       votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
       gd.durationMins * 60,

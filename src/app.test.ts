@@ -379,6 +379,47 @@ describe("POST /internal/gds/:id/tally-points", () => {
   });
 });
 
+describe("organiser speaking time", () => {
+  it("stores the organiser's speaking time and counts votes for them", async () => {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
+    const gdId = (await createGd(ctx.app, "org-1", { entryFeeCents: 0 })).json().id;
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
+
+    const spoke = await ctx.app.inject({
+      method: "POST",
+      url: `/internal/gds/${gdId}/participants/org-1/spoken-seconds`,
+      headers: { "x-internal-service-token": TOKEN },
+      payload: { spokenSeconds: 90 },
+    });
+    expect(spoke.statusCode).toBe(200);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 60);
+
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/complete`, headers: { "x-internal-service-token": TOKEN } });
+    const list = await ctx.app.inject({ method: "GET", url: `/gds/${gdId}/participants`, headers: { "x-user-id": "speaker-a" } });
+    expect(list.json().organizerSpokenSeconds).toBe(90);
+
+    await ctx.app.inject({
+      method: "POST",
+      url: `/gds/${gdId}/vote`,
+      headers: { "x-user-id": "speaker-a" },
+      payload: { firstUserId: "org-1" },
+    });
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    // 30 min GD = 1800s, organiser spoke 90s, ranked first: 1800 / 90 = 20
+    expect(ctx.userClient.gdPointsCalls).toContainEqual({ userId: "org-1", points: 20 });
+  });
+
+  it("ignores a speaking time for someone who is neither organiser nor participant", async () => {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    const gdId = (await createGd(ctx.app, "org-1", { entryFeeCents: 0 })).json().id;
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "stranger", 50);
+    expect((await ctx.gdsRepository.findById(gdId))?.organizerSpokenSeconds).toBe(0);
+  });
+});
+
 describe("admin cancel", () => {
   it("requires admin role", async () => {
     const { app } = build();
