@@ -420,6 +420,39 @@ describe("organiser speaking time", () => {
   });
 });
 
+describe("GET /internal/users/:userId/gd-stats", () => {
+  it("sums discussions, organised GDs, top-3 finishes, speaking time and points", async () => {
+    const ctx = build();
+    ctx.userClient.eligibilityByUser.set("org-1", { canOrganizeGD: true, canAttendGD: true });
+    ctx.userClient.eligibilityByUser.set("speaker-a", { canOrganizeGD: false, canAttendGD: true });
+    const gdId = (await createGd(ctx.app, "org-1", { entryFeeCents: 0 })).json().id;
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "org-1", 90);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 60);
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/complete`, headers: { "x-internal-service-token": TOKEN } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "speaker-a" }, payload: { firstUserId: "org-1" } });
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "org-1" }, payload: { firstUserId: "speaker-a" } });
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+
+    const org = await ctx.app.inject({ method: "GET", url: "/internal/users/org-1/gd-stats", headers: { "x-internal-service-token": TOKEN } });
+    expect(org.json()).toEqual({ discussions: 1, organised: 1, topThreeFinishes: 1, firstPlaces: 0, spokenSeconds: 90, points: 20 });
+    const speaker = await ctx.app.inject({ method: "GET", url: "/internal/users/speaker-a/gd-stats", headers: { "x-internal-service-token": TOKEN } });
+    expect(speaker.json()).toMatchObject({ discussions: 1, organised: 0, topThreeFinishes: 1, firstPlaces: 1, spokenSeconds: 60, points: 30 });
+  });
+
+  it("is zero for someone who never took part", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "GET", url: "/internal/users/nobody/gd-stats", headers: { "x-internal-service-token": TOKEN } });
+    expect(res.json()).toEqual({ discussions: 0, organised: 0, topThreeFinishes: 0, firstPlaces: 0, spokenSeconds: 0, points: 0 });
+  });
+
+  it("needs the internal token", async () => {
+    const { app } = build();
+    const res = await app.inject({ method: "GET", url: "/internal/users/nobody/gd-stats" });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
 describe("admin cancel", () => {
   it("requires admin role", async () => {
     const { app } = build();
