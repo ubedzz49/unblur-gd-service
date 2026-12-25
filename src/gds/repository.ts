@@ -93,7 +93,10 @@ export interface GdsRepository {
   listDueToStart(now: Date): Promise<Gd[]>;
   listDueToFinish(now: Date): Promise<Gd[]>;
   listDueForTally(votingClosedBefore: Date): Promise<Gd[]>;
-  markPointsTallied(id: string): Promise<void>;
+  // marks the GD tallied only if nobody has yet; true means this caller does the tally
+  claimTally(id: string): Promise<boolean>;
+  // undoes a claim whose tally failed, so the sweep tries again
+  releaseTally(id: string): Promise<void>;
 
   userStats(userId: string): Promise<UserGdStats>;
 }
@@ -262,8 +265,14 @@ export class InMemoryGdsRepository implements GdsRepository {
     );
   }
 
-  async markPointsTallied(id: string): Promise<void> {
+  async claimTally(id: string): Promise<boolean> {
+    if (this.tallied.has(id)) return false;
     this.tallied.add(id);
+    return true;
+  }
+
+  async releaseTally(id: string): Promise<void> {
+    this.tallied.delete(id);
   }
 
   async userStats(userId: string): Promise<UserGdStats> {
