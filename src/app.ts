@@ -341,6 +341,12 @@ export function buildApp(
     }
 
     request.log.info({ gdId: gd.id, voterUserId }, "gd vote submitted");
+    // once everyone in the room has voted there is nothing left to wait for: tally now rather
+    // than at the end of the voting window. A failure here is left for the sweep.
+    const voters = new Set((await gdsRepository.listVotes(gd.id)).map((v) => v.voterUserId));
+    if ([...memberIds].every((id) => voters.has(id))) {
+      await tallyGd(gd).catch((err) => request.log.error({ gdId: gd.id, err }, "tally after the last vote failed"));
+    }
     return reply.code(201).send({ voted: true });
   });
 
@@ -408,39 +414,36 @@ export function buildApp(
   }
 
   // Tallies votes into gd_speaker_points for the top 3 and credits gd_points on User Service.
-  // Runs once per GD: refuses a second run once points exist, and marks the GD tallied even
-  // when nobody voted so the sweep stops looking at it.
+  // Runs once per GD: the sweep (voting closed), the last member's vote and an admin can all
+  // ask at once, so the GD is claimed first and only the caller that claims it tallies. A tally
+  // that fails part-way gives the claim back so the sweep retries it.
   async function tallyGd(gd: Gd) {
-    const existing = await gdsRepository.listSpeakerPoints(gd.id);
-    if (existing.length > 0) {
-      await gdsRepository.markPointsTallied(gd.id);
-      return { alreadyTallied: true, results: existing };
+    if (!(await gdsRepository.claimTally(gd.id))) {
+      return { alreadyTallied: true, results: await gdsRepository.listSpeakerPoints(gd.id) };
     }
+    try {
+      const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
+      if (votes.length === 0) return { alreadyTallied: false, results: [] };
 
-    const [votes, participants] = await Promise.all([gdsRepository.listVotes(gd.id), gdsRepository.listParticipants(gd.id)]);
-    if (votes.length === 0) {
-      await gdsRepository.markPointsTallied(gd.id);
-      return { alreadyTallied: false, results: [] };
+      const totals = tallyPoints(
+        votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
+        gd.durationMins * 60,
+        speakingTimes(gd, participants),
+      );
+      const top3 = totals.sort((a, b) => b.points - a.points).slice(0, 3);
+      await gdsRepository.saveSpeakerPoints(
+        gd.id,
+        top3.map((t, i) => ({ userId: t.userId, points: t.points, rankInGd: (i + 1) as 1 | 2 | 3 })),
+      );
+      for (const t of top3) {
+        await userClient.incrementGdPoints(t.userId, t.points);
+      }
+      app.log.info({ gdId: gd.id, top3: top3.map((t) => t.userId) }, "gd points tallied");
+      return { alreadyTallied: false, results: top3 };
+    } catch (err) {
+      await gdsRepository.releaseTally(gd.id);
+      throw err;
     }
-
-    const spokenSecondsByUserId = speakingTimes(gd, participants);
-    const totals = tallyPoints(
-      votes.map((v) => ({ rank: v.rank, votedUserId: v.votedUserId })),
-      gd.durationMins * 60,
-      spokenSecondsByUserId,
-    );
-    const top3 = totals.sort((a, b) => b.points - a.points).slice(0, 3);
-    await gdsRepository.saveSpeakerPoints(
-      gd.id,
-      top3.map((t, i) => ({ userId: t.userId, points: t.points, rankInGd: (i + 1) as 1 | 2 | 3 })),
-    );
-    for (const t of top3) {
-      await userClient.incrementGdPoints(t.userId, t.points);
-    }
-    await gdsRepository.markPointsTallied(gd.id);
-
-    app.log.info({ gdId: gd.id, top3: top3.map((t) => t.userId) }, "gd points tallied");
-    return { alreadyTallied: false, results: top3 };
   }
 
   app.post<{ Params: { id: string } }>("/internal/gds/:id/complete", async (request, reply) => {
