@@ -9,6 +9,8 @@ export interface Gd {
   joinUrl: string | null;
   providerRoomId: string | null;
   status: "scheduled" | "live" | "completed" | "cancelled";
+  // the organiser speaks too but has no participant row, so their time lives on the GD
+  organizerSpokenSeconds: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -68,6 +70,7 @@ export interface GdsRepository {
   getParticipant(gdId: string, userId: string): Promise<Participant | null>;
   listParticipants(gdId: string): Promise<Participant[]>;
   removeParticipant(gdId: string, userId: string): Promise<void>;
+  // stores a participant's speaking time, or the organiser's when userId is the organiser
   setSpokenSeconds(gdId: string, userId: string, spokenSeconds: number): Promise<void>;
 
   createVote(gdId: string, voterUserId: string, rank: 1 | 2 | 3, votedUserId: string): Promise<Vote>;
@@ -81,6 +84,11 @@ export interface GdsRepository {
   listDueToFinish(now: Date): Promise<Gd[]>;
   listDueForTally(votingClosedBefore: Date): Promise<Gd[]>;
   markPointsTallied(id: string): Promise<void>;
+}
+
+// Speaking time of everyone who could be voted for: the organiser and each participant.
+export function speakingTimes(gd: Pick<Gd, "organizerUserId" | "organizerSpokenSeconds">, participants: Pick<Participant, "userId" | "spokenSeconds">[]): Map<string, number> {
+  return new Map([[gd.organizerUserId, gd.organizerSpokenSeconds], ...participants.map((p) => [p.userId, p.spokenSeconds] as [string, number])]);
 }
 
 export function gdEndsAt(gd: Pick<Gd, "scheduledAt" | "durationMins">): number {
@@ -110,6 +118,7 @@ export class InMemoryGdsRepository implements GdsRepository {
       joinUrl: null,
       providerRoomId: null,
       status: "scheduled",
+      organizerSpokenSeconds: 0,
       createdAt: now,
       updatedAt: now,
     };
@@ -191,7 +200,12 @@ export class InMemoryGdsRepository implements GdsRepository {
   async setSpokenSeconds(gdId: string, userId: string, spokenSeconds: number): Promise<void> {
     const key = `${gdId}:${userId}`;
     const existing = this.participants.get(key);
-    if (existing) this.participants.set(key, { ...existing, spokenSeconds });
+    if (existing) {
+      this.participants.set(key, { ...existing, spokenSeconds });
+      return;
+    }
+    const gd = this.gds.get(gdId);
+    if (gd && gd.organizerUserId === userId) this.gds.set(gdId, { ...gd, organizerSpokenSeconds: spokenSeconds });
   }
 
   async createVote(gdId: string, voterUserId: string, rank: 1 | 2 | 3, votedUserId: string): Promise<Vote> {
