@@ -379,6 +379,55 @@ describe("POST /internal/gds/:id/tally-points", () => {
   });
 });
 
+describe("tally when everyone has voted", () => {
+  it("credits points as soon as the last person in the room votes, once", async () => {
+    const ctx = build();
+    for (const id of ["org-1", "speaker-a", "speaker-b"]) ctx.userClient.eligibilityByUser.set(id, { canOrganizeGD: true, canAttendGD: true });
+    const gdId = (await createGd(ctx.app, "org-1", { entryFeeCents: 0 })).json().id;
+    for (const id of ["speaker-a", "speaker-b"]) await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": id } });
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "org-1", 90);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 120);
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-b", 60);
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/complete`, headers: { "x-internal-service-token": TOKEN } });
+
+    const vote = (voter: string, first: string) =>
+      ctx.app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": voter }, payload: { firstUserId: first } });
+    await vote("speaker-a", "org-1");
+    await vote("speaker-b", "org-1");
+    expect(ctx.userClient.gdPointsCalls).toHaveLength(0); // the organiser hasn't voted yet
+    await vote("org-1", "speaker-a");
+    // 30 min = 1800s: organiser ranked 1st twice at 90s spoken = 2 x 20; speaker-a once at 120s = 15
+    expect(ctx.userClient.gdPointsCalls).toEqual(expect.arrayContaining([{ userId: "org-1", points: 40 }, { userId: "speaker-a", points: 15 }]));
+
+    ctx.userClient.gdPointsCalls.length = 0;
+    const again = await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    expect(again.json().alreadyTallied).toBe(true);
+    await ctx.app.inject({ method: "POST", url: "/internal/gds/sweep", headers: { "x-internal-service-token": TOKEN } });
+    expect(ctx.userClient.gdPointsCalls).toHaveLength(0);
+  });
+
+  it("gives the GD back to the sweep when crediting points fails", async () => {
+    const ctx = build();
+    for (const id of ["org-1", "speaker-a"]) ctx.userClient.eligibilityByUser.set(id, { canOrganizeGD: true, canAttendGD: true });
+    const gdId = (await createGd(ctx.app, "org-1", { entryFeeCents: 0 })).json().id;
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/join`, headers: { "x-user-id": "speaker-a" } });
+    await ctx.gdsRepository.setSpokenSeconds(gdId, "speaker-a", 60);
+    await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/complete`, headers: { "x-internal-service-token": TOKEN } });
+    const real = ctx.userClient.incrementGdPoints.bind(ctx.userClient);
+    ctx.userClient.incrementGdPoints = async () => {
+      throw new Error("user-service down");
+    };
+    await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "org-1" }, payload: { firstUserId: "speaker-a" } });
+    const voted = await ctx.app.inject({ method: "POST", url: `/gds/${gdId}/vote`, headers: { "x-user-id": "speaker-a" }, payload: { firstUserId: "org-1" } });
+    expect(voted.statusCode).toBe(201); // the vote stands even though the tally failed
+
+    ctx.userClient.incrementGdPoints = real;
+    const retry = await ctx.app.inject({ method: "POST", url: `/internal/gds/${gdId}/tally-points`, headers: { "x-internal-service-token": TOKEN } });
+    expect(retry.json().alreadyTallied).toBe(false);
+    expect(ctx.userClient.gdPointsCalls.map((c) => c.userId)).toContain("speaker-a");
+  });
+});
+
 describe("organiser speaking time", () => {
   it("stores the organiser's speaking time and counts votes for them", async () => {
     const ctx = build();

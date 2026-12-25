@@ -238,8 +238,13 @@ export class PostgresGdsRepository implements GdsRepository {
     return rows.map(rowToGd);
   }
 
-  async markPointsTallied(id: string): Promise<void> {
-    await this.pool.query("UPDATE gds SET points_tallied_at = now() WHERE id = $1", [id]);
+  async claimTally(id: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query("UPDATE gds SET points_tallied_at = now() WHERE id = $1 AND points_tallied_at IS NULL", [id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async releaseTally(id: string): Promise<void> {
+    await this.pool.query("UPDATE gds SET points_tallied_at = NULL WHERE id = $1", [id]);
   }
 
   // one round trip: each figure is a scalar subquery over its own index
